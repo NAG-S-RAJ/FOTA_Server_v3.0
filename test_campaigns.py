@@ -880,7 +880,8 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             ("post", "/approve/{vin}"), ("post", "/reject/{vin}"),
             ("post", "/upload"), ("get", "/files/{filename}"),
             ("get", "/packages"), ("post", "/packages"),
-            ("get", "/package_repository"), ("get", "/packages/{package_name}")
+            ("get", "/package_repository"), ("get", "/packages/{package_name}"),
+            ("get", "/packages/{package_name}/download")
         }
         actual = {(method, path) for path, methods in self.app.openapi()["paths"].items() for method in methods}
         self.assertEqual(actual, expected)
@@ -1097,6 +1098,34 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
                 "missing": ["dp.bin", "sig.bin"],
             }))
             self.assertTrue(github.call_args.args[1].endswith("/contents/SGW%20Package"))
+
+    async def test_package_download_zips_folder_files(self):
+        import io
+        import zipfile
+        from fota_server import packages
+
+        listing = Mock(ok=True)
+        listing.json.return_value = [
+            {"type": "file", "name": "vsp.bin", "size": 4},
+            {"type": "file", "name": "dp.bin", "size": 3},
+            {"type": "dir", "name": "nested", "size": 0},
+        ]
+        binaries = [Mock(ok=True, content=b"vsp\0"), Mock(ok=True, content=b"dp\0")]
+        with patch.object(packages.requests, "request", side_effect=[listing, *binaries]) as github:
+            status, headers, body = await self.request_raw("GET", "/packages/SGW Package/download")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers[b"content-type"], b"application/zip")
+        self.assertIn(b'filename="SGW_Package.zip"', headers[b"content-disposition"])
+        with zipfile.ZipFile(io.BytesIO(body)) as bundle:
+            self.assertEqual({name: bundle.read(name) for name in bundle.namelist()},
+                             {"SGW Package/vsp.bin": b"vsp\0", "SGW Package/dp.bin": b"dp\0"})
+        self.assertTrue(github.call_args.args[1].endswith("/contents/SGW%20Package/dp.bin"))
+        self.assertEqual(github.call_args.kwargs["headers"]["Accept"], "application/vnd.github.raw+json")
+
+        listing.json.return_value = [{"type": "file", "name": "vsp.bin", "size": packages.PACKAGE_DOWNLOAD_MAX_BYTES + 1}]
+        with patch.object(packages.requests, "request", return_value=listing) as github:
+            self.assertEqual((await self.request("GET", "/packages/Big/download"))[0], 413)
+            self.assertEqual(github.call_count, 1)
 
     async def send_package(self, name="Demo_Package", files=None):
         import requests

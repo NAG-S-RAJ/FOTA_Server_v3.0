@@ -158,7 +158,9 @@ directories.
 The **Packages** dashboard page uses `GET /package_repository` for upload
 availability, `GET /packages` for folders, and `GET /packages/{package_name}`
 for file names, sizes, and missing or empty required binaries. These routes do
-not expose binary contents or credentials.
+not expose binary contents or credentials. `GET /packages/{package_name}/download`
+returns the folder's top-level files as `<package_name>.zip` (up to 100 MiB),
+fetched through the server's `GITHUB_TOKEN` so private repositories work.
 
 To enable publishing, give the server's `GITHUB_TOKEN` access to the package
 repository with **Contents: Read and write**. Uploads are disabled when it is

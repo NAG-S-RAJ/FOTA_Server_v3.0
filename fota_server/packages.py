@@ -1,10 +1,12 @@
 """GitHub package browsing and create-only, atomic package uploads."""
 
 import base64
+import io
 import re
+import zipfile
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 import requests
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -13,6 +15,7 @@ from . import config as settings, state
 
 router = APIRouter(tags=["Packages"])
 PACKAGE_FILES = ("vsp.bin", "dp.bin", "sig.bin")
+PACKAGE_DOWNLOAD_MAX_BYTES = 100 * 1024 * 1024
 
 
 def package_error(status, code, message):
@@ -20,9 +23,9 @@ def package_error(status, code, message):
     raise HTTPException(status_code=status, detail=message)
 
 
-def github_request(method, path="", payload=None, publishing=False):
+def github_request(method, path="", payload=None, publishing=False, raw=False):
     """Keep upstream errors and credentials out of client responses and logs."""
-    headers = {"Accept": "application/vnd.github+json"}
+    headers = {"Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json"}
     if settings.GITHUB_TOKEN:
         headers["Authorization"] = f"Bearer {settings.GITHUB_TOKEN}"
     try:
@@ -53,6 +56,8 @@ def github_request(method, path="", payload=None, publishing=False):
         }
         package_error(502, "GITHUB_REJECTED", messages.get(
             response.status_code, "GitHub could not complete the package request."))
+    if raw:
+        return response.content
     try:
         return response.json()
     except ValueError as error:
@@ -111,8 +116,7 @@ def get_packages():
     return {"packages": sorted(entry["name"] for entry in entries if entry["type"] == "dir")}
 
 
-@router.get("/packages/{package_name}")
-def get_package_files(package_name: str):
+def list_package_entries(package_name):
     validate_package_name(package_name)
     entries = github_request("GET", f"/contents/{quote(package_name, safe='')}")
     if not isinstance(entries, list) or any(
@@ -123,11 +127,37 @@ def get_package_files(package_name: str):
         for entry in entries
     ):
         package_error(502, "INVALID_RESPONSE", "GitHub returned an invalid package file listing.")
-    files = [{"name": entry["name"], "size": entry["size"]}
-             for entry in entries if entry["type"] == "file"]
+    return [{"name": entry["name"], "size": entry["size"]}
+            for entry in entries if entry["type"] == "file"]
+
+
+@router.get("/packages/{package_name}")
+def get_package_files(package_name: str):
+    files = list_package_entries(package_name)
     missing = [name for name in PACKAGE_FILES
                if not any(file["name"] == name and file["size"] > 0 for file in files)]
     return {"package_name": package_name, "files": files, "missing": missing}
+
+
+@router.get("/packages/{package_name}/download")
+def download_package(package_name: str):
+    files = list_package_entries(package_name)
+    if not files:
+        package_error(404, "PACKAGE_EMPTY", "The package folder has no files to download.")
+    if sum(file["size"] for file in files) > PACKAGE_DOWNLOAD_MAX_BYTES:
+        package_error(413, "DOWNLOAD_TOO_LARGE", "The package folder is too large to download as a zip.")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for file in files:
+            content = github_request(
+                "GET", f"/contents/{quote(package_name, safe='')}/{quote(file['name'], safe='')}", raw=True)
+            bundle.writestr(f"{package_name}/{file['name']}", content)
+    fallback = re.sub(r"[^A-Za-z0-9._-]", "_", package_name)
+    state.add_log(f"[PACKAGES][DOWNLOADED] folder={package_name}")
+    return Response(archive.getvalue(), media_type="application/zip", headers={
+        "Content-Disposition": f"attachment; filename=\"{fallback}.zip\"; filename*=UTF-8''{quote(package_name, safe='')}.zip",
+        "Cache-Control": "no-store",
+    })
 
 
 @router.post("/packages", status_code=201)
