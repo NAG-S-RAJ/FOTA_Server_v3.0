@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import base64
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -878,7 +879,8 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             ("delete", "/registered_tbm/{vin}"), ("post", "/register_tbm"),
             ("post", "/approve/{vin}"), ("post", "/reject/{vin}"),
             ("post", "/upload"), ("get", "/files/{filename}"),
-            ("get", "/packages")
+            ("get", "/packages"), ("post", "/packages"),
+            ("get", "/package_repository"), ("get", "/packages/{package_name}")
         }
         actual = {(method, path) for path, methods in self.app.openapi()["paths"].items() for method in methods}
         self.assertEqual(actual, expected)
@@ -1078,6 +1080,110 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual((await self.request(method, path))[0], 404)
+
+    async def test_package_details_distinguish_empty_and_missing_binaries(self):
+        from fota_server import packages
+
+        response = Mock(ok=True)
+        response.json.return_value = [
+            {"type": "file", "name": "vsp.bin", "size": 9},
+            {"type": "file", "name": "dp.bin", "size": 0},
+            {"type": "dir", "name": "sig.bin", "size": 0},
+        ]
+        with patch.object(packages.requests, "request", return_value=response) as github:
+            self.assertEqual(await self.request("GET", "/packages/SGW Package"), (200, {
+                "package_name": "SGW Package",
+                "files": [{"name": "vsp.bin", "size": 9}, {"name": "dp.bin", "size": 0}],
+                "missing": ["dp.bin", "sig.bin"],
+            }))
+            self.assertTrue(github.call_args.args[1].endswith("/contents/SGW%20Package"))
+
+    async def send_package(self, name="Demo_Package", files=None):
+        import requests
+
+        if files is None:
+            files = [("vsp.bin", b"vsp\0"), ("dp.bin", b"dp\0"), ("sig.bin", b"sig\0")]
+        upload = requests.Request(
+            "POST", "http://testserver/packages", data={"package_name": name},
+            files=[("files", (filename, binary)) for filename, binary in files],
+        ).prepare()
+        status, _, body = await self.request_raw(
+            "POST", "/packages", body=upload.body,
+            headers=[(name.lower().encode(), value.encode()) for name, value in upload.headers.items()],
+        )
+        return status, json.loads(body)
+
+    async def test_package_upload_rejects_unconfigured_and_invalid_requests(self):
+        from fota_server import packages
+
+        with patch.object(self.settings, "GITHUB_TOKEN", None), \
+                patch.object(packages.requests, "request") as github:
+            self.assertFalse((await self.request("GET", "/package_repository"))[1]["upload_enabled"])
+            self.assertEqual((await self.send_package())[0], 503)
+            with patch.object(self.settings, "GITHUB_TOKEN", "test-token"), \
+                    patch.object(self.settings, "PACKAGE_FILE_MAX_BYTES", 8):
+                self.assertTrue((await self.request("GET", "/package_repository"))[1]["upload_enabled"])
+                for arguments, expected in [
+                    ({"name": "../outside"}, 422),
+                    ({"files": [("vsp.bin", b"x"), ("dp.bin", b"y")]}, 422),
+                    ({"files": [("vsp.bin", b"x"), ("dp.bin", b"x"), ("dp.bin", b"y")]}, 422),
+                    ({"files": [("vsp.bin", b"x"), ("dp.bin", b"y"), ("sig.bin", b"")]}, 422),
+                    ({"files": [("vsp.bin", b"x"), ("dp.bin", b"y"), ("sig.bin", b"z" * 9)]}, 413),
+                ]:
+                    with self.subTest(arguments=arguments):
+                        self.assertEqual((await self.send_package(**arguments))[0], expected)
+            github.assert_not_called()
+
+    async def test_package_upload_publishes_one_commit_and_never_overwrites_folders(self):
+        from fota_server import packages
+
+        def response(payload, status=200):
+            answer = Mock(ok=status < 400, status_code=status)
+            answer.json.return_value = payload
+            return answer
+
+        setup = [
+            response({"default_branch": "release/demo"}),
+            response({"object": {"sha": "parent"}}),
+            response({"tree": {"sha": "original-tree"}}),
+        ]
+        writes = [
+            response({"sha": sha}) for sha in ("vsp", "dp", "sig", "new-tree", "new-commit")
+        ]
+        with patch.object(self.settings, "GITHUB_TOKEN", "test-token"), \
+                patch.object(packages.requests, "request") as github:
+            github.side_effect = [*setup, response({"truncated": False, "tree": [{"path": "demo_package"}]})]
+            self.assertEqual((await self.send_package())[0], 409)
+            self.assertTrue(all(call.args[0] == "GET" for call in github.call_args_list))
+
+            github.reset_mock()
+            root = response({"truncated": False, "tree": [{"path": "README.md"}]})
+            github.side_effect = [*setup, root, *writes, response({"object": {"sha": "new-commit"}})]
+            self.assertEqual(await self.send_package(), (201, {
+                "status": "created", "package_name": "Demo_Package", "commit": "new-commit",
+            }))
+            calls = github.call_args_list
+            self.assertEqual([call.args[0] for call in calls], [
+                "GET", "GET", "GET", "GET", "POST", "POST", "POST", "POST", "POST", "PATCH",
+            ])
+            for call, name in zip(calls[4:7], ("vsp", "dp", "sig")):
+                self.assertTrue(call.args[1].endswith("/git/blobs"))
+                self.assertEqual(base64.b64decode(call.kwargs["json"]["content"]), name.encode() + b"\0")
+            self.assertEqual(calls[7].kwargs["json"], {
+                "base_tree": "original-tree",
+                "tree": [{"path": f"Demo_Package/{name}.bin", "mode": "100644", "type": "blob", "sha": name}
+                         for name in ("vsp", "dp", "sig")],
+            })
+            self.assertEqual(calls[8].kwargs["json"]["parents"], ["parent"])
+            self.assertTrue(calls[9].args[1].endswith("/git/refs/heads/release/demo"))
+            self.assertEqual(calls[9].kwargs["json"], {"sha": "new-commit", "force": False})
+
+            github.reset_mock()
+            github.side_effect = [*setup, root, *writes, response({}, 422)]
+            status, result = await self.send_package()
+            self.assertEqual(status, 409)
+            self.assertIn("Refresh before retrying", result["detail"])
+            self.assertEqual(github.call_count, 10)
 
     async def create_package_campaign(self, target_ecu="SGW", **overrides):
         parameters = {

@@ -7,6 +7,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATABASE_URL = os.getenv("DATABASE_URL")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 PACKAGE_REPOSITORY = os.getenv("PACKAGE_REPOSITORY", "NAG-S-RAJ/Packages")
+PACKAGE_FILE_MAX_BYTES = 25 * 1024 * 1024
 PUBLIC_URL = os.getenv("PUBLIC_URL", "https://fota-server-v3-0.onrender.com")
 AUTH_SECRET = "FOTA_DEMO_SECRET"
 UPLOAD_FOLDER = str(BASE_DIR / "uploads")

@@ -17,7 +17,7 @@ The launch file remains `server.py`; application code lives in `fota_server/`.
 | `fota_server/campaigns.py` | Campaign creation, execution, stopping, deletion, listing and timeout watchdog |
 | `fota_server/campaign_status.py` | Pure campaign-state, progress and timeout rules |
 | `fota_server/vehicles.py` | VIN registration, inventory, approval, rejection and deletion |
-| `fota_server/packages.py` | Read-only GitHub package folder listing |
+| `fota_server/packages.py` | GitHub package folder/file listing and protected, create-only package uploads |
 | `fota_server/storage.py` | Local binary upload/download and SHA-256 calculation |
 | `fota_server/websocket.py` | Device authentication, heartbeats, progress and completion messages |
 
@@ -62,7 +62,7 @@ Configuration is centralized in `fota_server/config.py`:
 | `DATABASE_URL` | PostgreSQL connection URL, required at startup |
 | `PORT` | Port used by `python server.py` |
 | `PUBLIC_URL` | Public server origin; defaults to `https://fota-server-v3-0.onrender.com` |
-| `GITHUB_TOKEN` | Optional server-side GitHub token for reading package folders |
+| `GITHUB_TOKEN` | Server-side GitHub token: Contents read for browsing private repositories, Contents read/write to publish packages |
 | `PACKAGE_REPOSITORY` | Package folder repository, defaults to `NAG-S-RAJ/Packages`; uses its default branch |
 | `CAMPAIGN_ACK_TIMEOUT_SECONDS` | Acknowledgement-stage deadline |
 | `CAMPAIGN_RUNNING_TIMEOUT_SECONDS` | Running/progress stall deadline |
@@ -154,6 +154,25 @@ campaign records is independent of the removed GitHub repository feature.
 GitHub errors return HTTP 502, not an empty/successful package list. Package
 folders need a tracked placeholder such as `.gitkeep`; Git does not track empty
 directories.
+
+The **Packages** dashboard page uses `GET /package_repository` for upload
+availability, `GET /packages` for folders, and `GET /packages/{package_name}`
+for file names, sizes, and missing or empty required binaries. These routes do
+not expose binary contents or credentials.
+
+To enable publishing, give the server's `GITHUB_TOKEN` access to the package
+repository with **Contents: Read and write**. Uploads are disabled when it is
+unset. No separate upload key is required, so anyone who can reach the server
+API can publish new folders; share the server URL only with trusted users.
+`POST /packages` accepts multipart `package_name` and three repeatable `files`
+parts named `vsp.bin`, `dp.bin`, and `sig.bin` (nonempty, at most 25 MiB each),
+with a `Content-Length` header. Use a
+folder name starting with a letter or number and containing only letters,
+numbers, dots, underscores, or hyphens. Each upload creates one commit on
+the default branch; the branch must allow direct updates by the token owner.
+Existing folder names are rejected (case-insensitive), and branch updates
+are never forced. If publishing cannot be confirmed, refresh before retrying.
+Publishing to GitHub does not provision the TBM's local `Packages` directory.
 
 Create a campaign with `target_ecu=SGW|SPAAK|BOTH` and `package_name=<folder name>`
 alongside the normal VIN, campaign metadata, initiation, and retry settings.
