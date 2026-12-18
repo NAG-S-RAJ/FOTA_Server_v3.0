@@ -16,7 +16,7 @@ The launch file remains `server.py`; application code lives in `fota_server/`.
 | `fota_server/state.py` | Shared connected/pending devices, authentication challenges and activity logs |
 | `fota_server/campaigns.py` | Campaign creation, execution, stopping, deletion, listing and timeout watchdog |
 | `fota_server/campaign_status.py` | Pure campaign-state, progress and timeout rules |
-| `fota_server/vehicles.py` | Vehicle registration, listing, versions, approval, rejection and deletion |
+| `fota_server/vehicles.py` | VIN registration, inventory, approval, rejection and deletion |
 | `fota_server/packages.py` | Read-only GitHub package folder listing |
 | `fota_server/storage.py` | Local binary upload/download and SHA-256 calculation |
 | `fota_server/websocket.py` | Device authentication, heartbeats, progress and completion messages |
@@ -104,8 +104,8 @@ Execute always places the campaign in `waiting_vehicle`, including when the
 VIN is already online. The dashboard labels this **Waiting for Matching VIN
 Ping**. It does not send campaign details until the next authenticated ping.
 
-Each approved TBM heartbeat includes its VIN and all six current-session
-inventory fields. Before dispatch, the server verifies the sending socket is
+Each approved TBM heartbeat includes only `type: "heartbeat"` and its VIN.
+Inventory is retained from registration. Before dispatch, the server verifies the sending socket is
 the approved connection for that VIN and the payload VIN equals its authenticated
 VIN. Only queued campaigns with this same VIN are eligible. Other inventory
 parameters are not compared or required for dispatch.
@@ -165,9 +165,48 @@ the updated dashboard and TBM.
 Execute, scheduling, retries, and VIN-only heartbeat matching are unchanged.
 The device message includes the selected folder name, not a path, archive,
 download URL, checksum, or software version. The TBM echoes `package_name` in
-`campaign_ack`. A matching acknowledgement completes **receipt only**, recording
-`Package Received` without updating vehicle versions or claiming installation.
-Package campaigns cannot report firmware progress or installation completion.
+`campaign_ack`. A matching acknowledgement becomes **acknowledged**, not completed.
+TBM then pushes local VSP, DP, and signature files to SGW on four separate TCP
+connections (framed campaign JSON, raw VSP, raw DP, raw signature). Files live in
+`FOTA_DEMO/TBM_SW/Packages/<package_name>/`, beside `TBM_SW_v2.0`; no GitHub download occurs.
+
+SGW sends the agreed temporary length-prefixed JSON report to TBM port 5000:
+`{"type":"campaign_status","status":"installed","erc":0}`. TBM forwards it unchanged
+inside `{"type":"sgw_status","campaign_id":"...","report":{...}}` on its approved
+VIN's authenticated socket. Optional report `campaign_id` must also match.
+Statuses `received` and `installing` keep the campaign active; only `installed`
+with ERC 0 completes it. `failed` or any nonzero unsigned 32-bit ERC invokes the
+failure path (`SGW_FAILED` or `SGW_ERC_<number>`), with automatic retry disabled
+and recovery required after SGW contact. Legacy device
+`completed`/progress messages cannot complete package campaigns.
+
+Startup adds `sgw_status`, `sgw_erc`, and `sgw_report` columns. Campaign details
+return the latest raw report and history preserves every accepted report.
+Retries clear the previous attempt's latest SGW fields, not its history.
+Duplicate status reports do not extend the stage deadline; vehicle versions are
+not inferred. Existing campaign timeouts still apply while waiting for SGW.
+Each file requires its own SGW `file_request` and positive `file_ack`; VSP
+additionally waits 120 seconds after campaign JSON closes. All three verified
+files are required before an installed/ERC-0 report can complete a campaign.
+Stage/byte progress is reported separately from VIN-only heartbeats.
+
+Dispatch generates a fresh `attempt_id`; stale attempts cannot modify a newer
+campaign attempt. Durable TBM reports carry `message_id`; the `device_reports`
+table deduplicates accepted reports and `report_ack` confirms persistence.
+Details expose stage, verified files, retryability, and recovery requirement.
+Permanent precheck errors do not consume automatic retries; transient pre-contact
+failures may retry within the configured limit. Watchdog/send failures with an
+uncertain SGW state require manual recovery, not blind package retransmission.
+Reset/verify SGW idle, then restart TBM using `--confirm-sgw-reset` before a new
+transfer. No remote SGW reset/query command is defined.
+
+Startup removes obsolete SGW/SPAAK/BCM software-version columns from vehicle and
+campaign tables. Back up these values first if historical retention is required.
+New vehicle registration needs only VIN; decoded inventory remains supported.
+On an idle heartbeat with no active/queued/retrying campaign, the server sends
+`{"type":"campaign_available","campaignAvailable":false}`. TBM sends SGW the full
+framed empty availability message only after five idle minutes, once per idle
+period. No start-install command or installation time is defined/sent here.
 Previously stored firmware campaigns retain their existing delivery behavior.
 
 ## Campaign Timeouts

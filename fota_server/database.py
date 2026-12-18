@@ -43,9 +43,7 @@ def ensure_connection():
 def migrate_spaak_schema(database_cursor):
     """Rename legacy BCM columns and values while preserving existing SPAAK data."""
     columns = (
-        ("registered_tbms", "bcm_version", "spaak_version"),
-        ("campaigns", "bcm_target_version", "spaak_target_version"),
-        ("campaigns", "bcm_firmware", "spaak_firmware")
+        ("campaigns", "bcm_firmware", "spaak_firmware"),
     )
     for table, previous, current in columns:
         database_cursor.execute(
@@ -76,10 +74,6 @@ def initialize_database():
 
         vin VARCHAR(50) PRIMARY KEY,
 
-        sgw_version VARCHAR(50),
-
-        spaak_version VARCHAR(50),
-
         added_on TIMESTAMPTZ
 
     )
@@ -98,10 +92,6 @@ def initialize_database():
 
         campaign_name VARCHAR(200),
 
-        sgw_target_version VARCHAR(50),
-
-        spaak_target_version VARCHAR(50),
-
         sgw_firmware VARCHAR(255),
 
         spaak_firmware VARCHAR(255),
@@ -118,6 +108,12 @@ def initialize_database():
     cursor.execute("ALTER TABLE campaigns ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP")
 
     migrate_spaak_schema(cursor)
+    for table, columns in (
+        ("registered_tbms", ("sgw_version", "spaak_version", "bcm_version")),
+        ("campaigns", ("sgw_target_version", "spaak_target_version", "bcm_target_version")),
+    ):
+        for column in columns:
+            cursor.execute(f"ALTER TABLE {table} DROP COLUMN IF EXISTS {column}")
 
     for column, definition in (
         ("execution_started_at", "DOUBLE PRECISION"),
@@ -133,7 +129,17 @@ def initialize_database():
         ("initiation", "VARCHAR(20) DEFAULT 'immediate'"),
         ("scheduled_at", "DOUBLE PRECISION"),
         ("description", "TEXT"),
-        ("package_name", "VARCHAR(255)")
+        ("package_name", "VARCHAR(255)"),
+        ("sgw_status", "VARCHAR(32)"),
+        ("sgw_erc", "BIGINT"),
+        ("sgw_report", "TEXT"),
+        ("attempt_id", "VARCHAR(64)"),
+        ("stage", "VARCHAR(64)"),
+        ("bytes_sent", "BIGINT DEFAULT 0"),
+        ("total_bytes", "BIGINT DEFAULT 0"),
+        ("verified_files", "TEXT DEFAULT '[]'"),
+        ("error_retryable", "BOOLEAN"),
+        ("recovery_required", "BOOLEAN DEFAULT FALSE")
     ):
         cursor.execute(f"ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS {column} {definition}")
 
@@ -149,6 +155,12 @@ def initialize_database():
     )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS campaign_events_campaign_idx ON campaign_events (campaign_id, id)")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS device_reports (
+            vin VARCHAR(50), message_id VARCHAR(64), campaign_id VARCHAR(100),
+            PRIMARY KEY (vin, message_id)
+        )
+    """)
     cursor.execute("""
         UPDATE campaigns AS campaign
         SET stopped_at=EXTRACT(EPOCH FROM stop_event.created_at)

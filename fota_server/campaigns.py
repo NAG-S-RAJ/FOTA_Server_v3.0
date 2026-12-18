@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import time
+import uuid
 
 from fastapi import APIRouter, HTTPException
 from starlette.concurrency import run_in_threadpool
@@ -21,8 +22,8 @@ def format_epoch(value):
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(value))
 
 
-def campaign_payload(campaign_id, target_ecu, campaign_name, sgw_target_version,
-                     spaak_target_version, sgw_firmware, spaak_firmware, package_name=""):
+def campaign_payload(campaign_id, target_ecu, campaign_name,
+                     sgw_firmware, spaak_firmware, package_name=""):
     """Send a package folder name, retaining firmware payloads for existing campaigns."""
     if package_name:
         return {
@@ -34,8 +35,6 @@ def campaign_payload(campaign_id, target_ecu, campaign_name, sgw_target_version,
         "campaign_id": campaign_id,
         "target_ecu": target_ecu,
         "campaign_name": campaign_name,
-        "sgw_target_version": sgw_target_version,
-        "spaak_target_version": spaak_target_version,
         "sgw_firmware": sgw_firmware,
         "spaak_firmware": spaak_firmware
     }
@@ -56,18 +55,22 @@ def campaign_payload(campaign_id, target_ecu, campaign_name, sgw_target_version,
 
 
 def fail_campaign(campaign_id, vin, expected_status, code, message, now,
-                  terminal_status="failed", extra_where="", extra_parameters=()):
+                  terminal_status="failed", extra_where="", extra_parameters=(),
+                  retryable=True, recovery_required=False):
     """Fails the campaign, or parks it in waiting_retry while retries remain. Returns the new status."""
     database.cursor.execute(
         f"""
         UPDATE campaigns
-        SET status=CASE WHEN COALESCE(retry_count, 0) < COALESCE(max_retries, 0)
+        SET status=CASE WHEN %s AND COALESCE(retry_count, 0) < COALESCE(max_retries, 0)
                         THEN 'waiting_retry' ELSE %s END,
-            error_code=%s, error_message=%s, failed_at=%s
+            error_code=%s, error_message=%s, failed_at=%s,
+            error_retryable=%s, recovery_required=%s
         WHERE campaign_id=%s AND vin=%s AND status=%s{extra_where}
         RETURNING status, COALESCE(retry_count, 0), COALESCE(max_retries, 0)
         """,
-        (terminal_status, code, message, now, campaign_id, vin, expected_status, *extra_parameters)
+        (retryable and not recovery_required, terminal_status, code, message, now,
+         retryable and not recovery_required, recovery_required,
+         campaign_id, vin, expected_status, *extra_parameters)
     )
     row = database.cursor.fetchone()
     database.conn.commit()
@@ -85,7 +88,7 @@ def fail_campaign(campaign_id, vin, expected_status, code, message, now,
                               f"{message} ({code}). Retry {retry_count + 1} of {max_retries} "
                               "starts when the vehicle is connected and pings.")
     else:
-        if max_retries:
+        if max_retries and retryable and not recovery_required:
             state.add_log(f"[RETRY][RETRIES_EXHAUSTED] campaign={campaign_id} vin={vin} "
                           f"all {max_retries} retries used; final status={new_status}")
         record_campaign_event(campaign_id, vin, "Failed", "FAILED", f"{message} ({code})")
@@ -101,8 +104,8 @@ async def dispatch_waiting_campaigns(vin, websocket, now=None):
     database.ensure_connection()
     database.cursor.execute(
         """
-        SELECT campaign_id, target_ecu, campaign_name, sgw_target_version,
-               spaak_target_version, sgw_firmware, spaak_firmware, status, failed_at, package_name
+        SELECT campaign_id, target_ecu, campaign_name,
+               sgw_firmware, spaak_firmware, status, failed_at, package_name
         FROM campaigns
         WHERE vin=%s AND status IN ('waiting_vehicle', 'waiting_retry')
         ORDER BY created_at, campaign_id
@@ -127,15 +130,18 @@ async def dispatch_waiting_campaigns(vin, websocket, now=None):
         return None
     retry_threshold = now - settings.CAMPAIGN_RETRY_DELAY_SECONDS  # failed_at must be older than the configured delay.
     row = next((item for item in waiting  # Preserve creation order while skipping retries not due yet.
-                if item[7] == "waiting_vehicle" or (item[8] or 0) <= retry_threshold), None)
+                if item[5] == "waiting_vehicle" or (item[6] or 0) <= retry_threshold), None)
     if row is None:
-        remaining = min((item[8] or 0) - retry_threshold for item in waiting)
+        remaining = min((item[6] or 0) - retry_threshold for item in waiting)
         state.add_log(f"[RETRY][RETRY_DELAY] vin={vin} campaign={waiting[0][0]} next retry allowed in {remaining:.0f}s")
         return None
-    campaign_id, waiting_status = row[0], row[7]
+    campaign_id, waiting_status = row[0], row[5]
     state.add_log(f"[DISPATCH][PING_RECEIVED] vin={vin} campaign={campaign_id} status={waiting_status}; preparing dispatch")
     try:
-        payload = campaign_payload(*row[:7], package_name=row[9] or "")
+        payload = campaign_payload(*row[:5], package_name=row[7] or "")
+        attempt_id = uuid.uuid4().hex
+        if row[7]:
+            payload["attempt_id"] = attempt_id
     except FileNotFoundError as error:
         database.cursor.execute(
             """
@@ -153,11 +159,13 @@ async def dispatch_waiting_campaigns(vin, websocket, now=None):
         database.cursor.execute(
             """
             UPDATE campaigns
-            SET status='sent', execution_started_at=%s, last_heartbeat_at=%s, last_progress_at=%s
+            SET status='sent', execution_started_at=%s, last_heartbeat_at=%s, last_progress_at=%s,
+                attempt_id=%s, stage='sent', bytes_sent=0, total_bytes=0, verified_files='[]',
+                error_retryable=NULL, recovery_required=FALSE
             WHERE campaign_id=%s AND status='waiting_vehicle'
             RETURNING campaign_id
             """,
-            (now, now, now, campaign_id)
+            (now, now, now, attempt_id, campaign_id)
         )
         claimed = database.cursor.fetchone()
         database.conn.commit()
@@ -175,11 +183,13 @@ async def dispatch_waiting_campaigns(vin, websocket, now=None):
             UPDATE campaigns
             SET status='sent', retry_count=COALESCE(retry_count, 0) + 1,
                 last_heartbeat_at=%s, last_progress_at=%s,
-                error_code=NULL, error_message=NULL, failed_at=NULL
+                error_code=NULL, error_message=NULL, failed_at=NULL,
+                sgw_status=NULL, sgw_erc=NULL, sgw_report=NULL, attempt_id=%s, stage='sent',
+                bytes_sent=0, total_bytes=0, verified_files='[]', error_retryable=NULL, recovery_required=FALSE
             WHERE campaign_id=%s AND status='waiting_retry'
             RETURNING retry_count, max_retries
             """,
-            (now, now, campaign_id)
+            (now, now, attempt_id, campaign_id)
         )
         claimed = database.cursor.fetchone()
         database.conn.commit()
@@ -196,7 +206,8 @@ async def dispatch_waiting_campaigns(vin, websocket, now=None):
     except Exception as error:
         state.add_log(f"[DISPATCH][SEND_FAILED] campaign={campaign_id} vin={vin} {type(error).__name__}: {error}")
         fail_campaign(campaign_id, vin, "sent", "SEND_FAILED", "Unable to send campaign to the vehicle.",
-                      time.time(), terminal_status="send_failed")
+                      time.time(), terminal_status="send_failed",
+                      retryable=not bool(row[7]), recovery_required=bool(row[7]))
         return None
     state.add_log(f"[DISPATCH][SENT] {attempt_label} sent -> vin={vin} campaign={campaign_id} "
                   f"target_ecu={payload['target_ecu']}")
@@ -224,7 +235,7 @@ async def expire_stalled_campaigns(now=None):
     initialize_campaign_timers(now)
     database.cursor.execute(
         """
-        SELECT campaign_id, vin, status, last_heartbeat_at, last_progress_at
+        SELECT campaign_id, vin, status, last_heartbeat_at, last_progress_at, package_name
         FROM campaigns
         WHERE LOWER(status) IN ('sent', 'acknowledged', 'running', 'executing', 'in_progress')
            OR LOWER(status) LIKE %s
@@ -233,7 +244,7 @@ async def expire_stalled_campaigns(now=None):
     )
     campaigns = database.cursor.fetchall()
     failures = []
-    for campaign_id, vin, status, heartbeat_at, progress_at in campaigns:
+    for campaign_id, vin, status, heartbeat_at, progress_at, package_name in campaigns:
         error = campaign_timeout_error(
             status, heartbeat_at, progress_at, now,
             ack_timeout=settings.CAMPAIGN_ACK_TIMEOUT_SECONDS,
@@ -247,7 +258,8 @@ async def expire_stalled_campaigns(now=None):
         new_status = fail_campaign(
             campaign_id, vin, status, code, message, now,
             extra_where=" AND last_heartbeat_at=%s AND last_progress_at=%s",
-            extra_parameters=(heartbeat_at, progress_at)
+            extra_parameters=(heartbeat_at, progress_at),
+            retryable=not bool(package_name), recovery_required=bool(package_name)
         )
         if new_status is None:
             state.add_log(f"[WATCHDOG][STATE_CHANGED] campaign={campaign_id} refreshed before timeout was applied")
@@ -511,8 +523,8 @@ async def get_campaigns_page(limit: int = 10, offset: int = 0, status: str = "",
     total = sum(status_counts.values())
 
     database.cursor.execute(f"""
-        SELECT campaign_id, vin, target_ecu, campaign_name, sgw_target_version,
-               spaak_target_version, sgw_firmware, spaak_firmware, status, created_at,
+        SELECT campaign_id, vin, target_ecu, campaign_name,
+               sgw_firmware, spaak_firmware, status, created_at,
                error_code, error_message, failed_at, max_retries, retry_count,
                initiation, scheduled_at, package_name
         FROM campaigns{where_clause}
@@ -523,11 +535,10 @@ async def get_campaigns_page(limit: int = 10, offset: int = 0, status: str = "",
     items = [
         {
             "campaign_id": row[0], "vin": row[1], "target_ecu": row[2], "campaign_name": row[3],
-            "sgw_target_version": row[4], "spaak_target_version": row[5], "sgw_firmware": row[6],
-            "spaak_firmware": row[7], "status": row[8], "created_at": row[9], "error_code": row[10],
-            "error_message": row[11], "failed_at": row[12], "max_retries": row[13] or 0,
-            "retry_count": row[14] or 0, "initiation": row[15] or "immediate", "scheduled_at": row[16],
-            "package_name": row[17]
+            "sgw_firmware": row[4], "spaak_firmware": row[5], "status": row[6],
+            "created_at": row[7], "error_code": row[8], "error_message": row[9],
+            "failed_at": row[10], "max_retries": row[11] or 0, "retry_count": row[12] or 0,
+            "initiation": row[13] or "immediate", "scheduled_at": row[14], "package_name": row[15]
         }
         for row in rows
     ]
@@ -548,8 +559,6 @@ async def get_campaigns():
             vin,
             target_ecu,
             campaign_name,
-            sgw_target_version,
-            spaak_target_version,
             sgw_firmware,
             spaak_firmware,
             status,
@@ -574,31 +583,30 @@ async def get_campaigns():
             "vin":row[1],
             "target_ecu":row[2],
             "campaign_name":row[3],
-            "sgw_target_version":row[4],
-            "spaak_target_version":row[5],
-            "sgw_firmware":row[6],
-            "spaak_firmware":row[7],
-            "status":row[8],
-            "created_at":row[9],
-            "error_code":row[10],
-            "error_message":row[11],
-            "failed_at":row[12],
-            "max_retries":row[13] or 0,
-            "retry_count":row[14] or 0,
-            "initiation":row[15] or "immediate",
-            "scheduled_at":row[16],
-            "package_name":row[17]
+            "sgw_firmware":row[4],
+            "spaak_firmware":row[5],
+            "status":row[6],
+            "created_at":row[7],
+            "error_code":row[8],
+            "error_message":row[9],
+            "failed_at":row[10],
+            "max_retries":row[11] or 0,
+            "retry_count":row[12] or 0,
+            "initiation":row[13] or "immediate",
+            "scheduled_at":row[14],
+            "package_name":row[15]
         }       
         for row in rows
     ]
 
 
 CAMPAIGN_DETAIL_FIELDS = (
-    "campaign_id", "vin", "target_ecu", "campaign_name", "sgw_target_version",
-    "spaak_target_version", "sgw_firmware", "spaak_firmware", "status", "created_at",
+    "campaign_id", "vin", "target_ecu", "campaign_name",
+    "sgw_firmware", "spaak_firmware", "status", "created_at",
     "error_code", "error_message", "failed_at", "stopped_at", "execution_started_at",
     "last_progress_at", "completed_at", "max_retries", "retry_count",
-    "initiation", "scheduled_at", "description", "package_name"
+    "initiation", "scheduled_at", "description", "package_name", "sgw_status", "sgw_erc", "sgw_report",
+    "attempt_id", "stage", "bytes_sent", "total_bytes", "verified_files", "error_retryable", "recovery_required"
 )
 
 
@@ -614,6 +622,8 @@ async def get_campaign(campaign_id: str):
         state.add_log(f"[API][CAMPAIGN_NOT_FOUND] details requested for unknown campaign={campaign_id}")
         raise HTTPException(status_code=404, detail="Campaign not found")
     result = dict(zip(CAMPAIGN_DETAIL_FIELDS, row))
+    result["sgw_report"] = json.loads(result["sgw_report"]) if result["sgw_report"] else None
+    result["verified_files"] = json.loads(result["verified_files"] or "[]")
     result["max_retries"] = result["max_retries"] or 0
     result["retry_count"] = result["retry_count"] or 0
     result["initiation"] = result["initiation"] or "immediate"
@@ -701,10 +711,6 @@ async def campaign(
 
     campaign_name:str,
 
-    sgw_target_version:str="",
-
-    spaak_target_version:str="",
-
     sgw_firmware:str="",
 
     spaak_firmware:str="",
@@ -731,9 +737,7 @@ async def campaign(
     target_ecu = target_ecu.strip().upper()
     state.add_log(f"[CAMPAIGN][REQUEST] campaign={campaign_id or '<empty>'} vin={vin or '<stored>'} execute={execute} "
                   f"max_retries={max_retries} initiation={initiation} scheduled_at={scheduled_at} "
-                  f"target_ecu={target_ecu or '-'} package={package_name or '-'} "
-                  f"sgw={sgw_target_version or '-'}:{sgw_firmware or '-'} "
-                  f"spaak={spaak_target_version or '-'}:{spaak_firmware or '-'}")
+                  f"target_ecu={target_ecu or '-'} package={package_name or '-'}")
 
     if not campaign_id:
         state.add_log("[CAMPAIGN][CAMPAIGN_ID_REQUIRED] request rejected")
@@ -777,7 +781,7 @@ async def campaign(
 
     database.cursor.execute(
         """
-         SELECT vin, campaign_name, sgw_target_version, spaak_target_version,
+         SELECT vin, campaign_name,
              sgw_firmware, spaak_firmware, status, initiation, scheduled_at, package_name, target_ecu
         FROM campaigns
         WHERE campaign_id=%s
@@ -787,16 +791,16 @@ async def campaign(
 
     existing = database.cursor.fetchone()
     if existing is not None:
-        if not execute or existing[6].lower() not in ("pending", "created"):
-            state.add_log(f"[CAMPAIGN][CAMPAIGN_NOT_EXECUTABLE] campaign={campaign_id} status={existing[6]} "
+        if not execute or existing[4].lower() not in ("pending", "created"):
+            state.add_log(f"[CAMPAIGN][CAMPAIGN_NOT_EXECUTABLE] campaign={campaign_id} status={existing[4]} "
                           f"execute={execute}: already exists or no longer awaiting execution")
             raise HTTPException(status_code=409, detail={
                 "code": "CAMPAIGN_NOT_EXECUTABLE",
                 "message": "Campaign already exists or is no longer awaiting execution."
             })
-        vin, campaign_name, sgw_target_version, spaak_target_version, sgw_firmware, spaak_firmware = existing[:6]
-        initiation, scheduled_at = existing[7] or "immediate", existing[8]
-        package_name, target_ecu = existing[9] or "", existing[10] or ""
+        vin, campaign_name, sgw_firmware, spaak_firmware = existing[:4]
+        initiation, scheduled_at = existing[5] or "immediate", existing[6]
+        package_name, target_ecu = existing[7] or "", existing[8] or ""
     elif initiation == "scheduled":
         execute = False
 
@@ -811,9 +815,9 @@ async def campaign(
         if target_ecu not in ("SGW", "SPAAK", "BOTH"):
             state.add_log(f"[CAMPAIGN][INVALID_ECU] campaign={campaign_id} target_ecu={target_ecu!r}")
             raise HTTPException(status_code=422, detail="Select SGW, SPAAK, or BOTH.")
-        if any((sgw_firmware, spaak_firmware, sgw_target_version, spaak_target_version)):
+        if any((sgw_firmware, spaak_firmware)):
             state.add_log(f"[CAMPAIGN][MIXED_PACKAGE_FIRMWARE] campaign={campaign_id}")
-            raise HTTPException(status_code=422, detail="Package campaigns do not accept firmware files or versions.")
+            raise HTTPException(status_code=422, detail="Package campaigns do not accept firmware files.")
         if existing is None:
             packages = await run_in_threadpool(get_packages)
             if len(package_name) > 255 or package_name not in packages["packages"]:
@@ -835,12 +839,6 @@ async def campaign(
         validation_error = ("PACKAGE_REQUIRED", "Select an available package folder")
     elif not target_ecu:
         validation_error = ("NO_ECU_SELECTED", "Select at least one ECU")
-    elif target_ecu == "SGW" and not sgw_target_version:
-        validation_error = ("SGW_VERSION_REQUIRED", "SGW target version is required")
-    elif target_ecu == "SPAAK" and not spaak_target_version:
-        validation_error = ("SPAAK_VERSION_REQUIRED", "SPAAK target version is required")
-    elif target_ecu == "BOTH" and not (sgw_target_version and spaak_target_version):
-        validation_error = ("VERSIONS_REQUIRED", "Both firmware files and versions are required")
     else:
         validation_error = None
     if validation_error:
@@ -849,8 +847,8 @@ async def campaign(
 
     try:
         campaign_payload(
-            campaign_id, target_ecu, campaign_name, sgw_target_version,
-            spaak_target_version, sgw_firmware, spaak_firmware, package_name=package_name
+            campaign_id, target_ecu, campaign_name,
+            sgw_firmware, spaak_firmware, package_name=package_name
         )
     except FileNotFoundError as error:
         state.add_log(f"[CAMPAIGN][FIRMWARE_MISSING] campaign={campaign_id} vin={vin}: {error}")
@@ -883,20 +881,17 @@ async def campaign(
                 """
                 INSERT INTO campaigns (
                     campaign_id, vin, target_ecu, campaign_name,
-                    sgw_target_version, spaak_target_version,
                     sgw_firmware, spaak_firmware, status,
                     execution_started_at, last_heartbeat_at, last_progress_at,
                     max_retries, retry_count, initiation, scheduled_at, description, package_name
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s)
                 """,
                 (
                     campaign_id,
                     vin,
                     target_ecu,
                     campaign_name,
-                    sgw_target_version,
-                    spaak_target_version,
                     sgw_firmware,
                     spaak_firmware,
                     new_status,

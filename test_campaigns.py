@@ -14,13 +14,14 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 import zipfile
 
 
 ROOT = Path(__file__).parent
-TBM_ROOT = ROOT.parent.parent / "TBM_SW" / "tbm"
+TBM_ROOT = ROOT.parent.parent / "TBM_SW" / "TBM_SW_v2.0" / "tbm"
 
 
 def load_server_functions(namespace, names):
@@ -149,8 +150,12 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
                 execution_started_at REAL, last_heartbeat_at REAL, last_progress_at REAL,
                 failed_at REAL, error_code TEXT, error_message TEXT,
                 max_retries INTEGER DEFAULT 0, retry_count INTEGER DEFAULT 0, completed_at REAL, stopped_at REAL,
-                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT, package_name TEXT
+                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT, package_name TEXT,
+                sgw_status TEXT, sgw_erc INTEGER, sgw_report TEXT,
+                attempt_id TEXT, stage TEXT, bytes_sent INTEGER DEFAULT 0, total_bytes INTEGER DEFAULT 0,
+                verified_files TEXT DEFAULT '[]', error_retryable INTEGER, recovery_required INTEGER DEFAULT 0
             );
+            CREATE TABLE device_reports (vin TEXT, message_id TEXT, campaign_id TEXT, PRIMARY KEY(vin, message_id));
             CREATE TABLE campaign_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT, vin TEXT, event_type TEXT,
                 status TEXT, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -175,7 +180,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             "connected_tbms": {}, "pending_tbms": {}, "pending_auth": {},
             "secrets": SimpleNamespace(token_hex=lambda size: "challenge"),
             "AUTH_SECRET": "secret", "json": json, "hashlib": hashlib,
-            "time": time, "datetime": datetime, "timedelta": timedelta, "timezone": timezone,
+            "time": time, "uuid": uuid, "datetime": datetime, "timedelta": timedelta, "timezone": timezone,
             "add_log": lambda message: None,
             "asyncio": asyncio, "CAMPAIGN_ACK_TIMEOUT_SECONDS": 600,
             "asynccontextmanager": asynccontextmanager, "suppress": suppress,
@@ -212,6 +217,8 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             "close_expired_campaigns",
             "campaign_progress_value", "campaign_lifespan", "campaign_payload", "fail_campaign", "campaign_watchdog",
             "dispatch_waiting_campaigns", "record_campaign_event", "format_epoch", "start_scheduled_campaigns",
+            "validate_sgw_report",
+            "acknowledge_report",
             "validate_inventory",
         })
 
@@ -269,7 +276,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
     async def create_draft(self):
         return await self.namespace["campaign"](
             campaign_id="draft-1", vin="VIN1", campaign_name="Gateway update",
-            sgw_target_version="2.0", sgw_firmware="sgw.bin", execute=False
+            sgw_firmware="sgw.bin", execute=False
         )
 
     async def test_create_execute_stop_lifecycle(self):
@@ -361,31 +368,29 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
         result = await self.namespace["campaign"](
             campaign_id="spaak-campaign", vin="VIN1", campaign_name="SPAAK update",
-            spaak_target_version="3.0", spaak_firmware="spaak.bin", execute=False
+            spaak_firmware="spaak.bin", execute=False
         )
         self.assertEqual(result["status"], "created")
         await self.namespace["execute_campaign"]("spaak-campaign")
         socket = await self.send_device_messages([{"type": "heartbeat"}])
         payload = socket.sent[-1]
         self.assertEqual(payload["target_ecu"], "SPAAK")
-        self.assertEqual(payload["spaak_target_version"], "3.0")
+        self.assertFalse(any("version" in key for key in payload))
         self.assertEqual(payload["spaak_firmware"], "spaak.bin")
         self.assertFalse(any("bcm" in key.lower() for key in payload))
         self.namespace["connected_tbms"].clear()
         await self.send_device_messages([{"type": "completed", "campaign_id": "spaak-campaign",
                                          "target_ecu": "SPAAK", "spaak_version": "3.0"}])
-        self.assertEqual(self.database.execute("SELECT spaak_version FROM registered_tbms").fetchone()[0], "3.0")
+        self.assertEqual(self.database.execute("SELECT spaak_version FROM registered_tbms").fetchone()[0], "1.0")
 
     async def test_existing_database_is_migrated_without_data_loss(self):
-        self.database.execute("ALTER TABLE registered_tbms RENAME COLUMN spaak_version TO bcm_version")
-        self.database.execute("ALTER TABLE campaigns RENAME COLUMN spaak_target_version TO bcm_target_version")
         self.database.execute("ALTER TABLE campaigns RENAME COLUMN spaak_firmware TO bcm_firmware")
-        self.database.execute("UPDATE campaigns SET target_ecu='BCM', bcm_target_version='2.0', bcm_firmware='existing.bin'")
+        self.database.execute("UPDATE campaigns SET target_ecu='BCM', bcm_firmware='existing.bin'")
         for attempt in range(2):
             self.namespace["migrate_spaak_schema"](SchemaCursor(self.database))
         self.assertEqual(self.database.execute("SELECT spaak_version FROM registered_tbms").fetchone()[0], "1.0")
-        row = self.database.execute("SELECT target_ecu, spaak_target_version, spaak_firmware FROM campaigns").fetchone()
-        self.assertEqual(row, ("SPAAK", "2.0", "existing.bin"))
+        row = self.database.execute("SELECT target_ecu, spaak_firmware FROM campaigns").fetchone()
+        self.assertEqual(row, ("SPAAK", "existing.bin"))
 
     async def send_device_messages(self, messages, on_approved=None):
         authentication = [
@@ -437,7 +442,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_campaign_is_retried_only_when_vehicle_pings(self):
         await self.namespace["campaign"](
             campaign_id="retry-1", vin="VIN1", campaign_name="Retry update",
-            sgw_target_version="2.0", sgw_firmware="sgw.bin", execute=False, max_retries=2
+            sgw_firmware="sgw.bin", execute=False, max_retries=2
         )
         self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
         socket = TestSocket()
@@ -472,7 +477,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_retry_count_rejected(self):
         with self.assertRaises(HTTPException) as raised:
             await self.namespace["campaign"](
-                campaign_id="bad", vin="VIN1", campaign_name="x", sgw_target_version="2.0",
+                campaign_id="bad", vin="VIN1", campaign_name="x",
                 sgw_firmware="sgw.bin", execute=False, max_retries=11
             )
         self.assertEqual(raised.exception.status_code, 422)
@@ -480,7 +485,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
     async def create_mode_campaign(self, initiation, scheduled_at=None):
         self.database.execute("DELETE FROM campaigns")
         result = await self.namespace["campaign"](
-            campaign_id="mode-1", vin="VIN1", campaign_name="Mode", sgw_target_version="2.0",
+            campaign_id="mode-1", vin="VIN1", campaign_name="Mode",
             sgw_firmware="sgw.bin", execute=False, initiation=initiation, scheduled_at=scheduled_at,
             description="Gateway fix"
         )
@@ -524,7 +529,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(initiation=initiation, scheduled_at=scheduled_at):
                 with self.assertRaises(HTTPException) as raised:
                     await self.namespace["campaign"](
-                        campaign_id="bad", vin="VIN1", campaign_name="x", sgw_target_version="2.0",
+                        campaign_id="bad", vin="VIN1", campaign_name="x",
                         sgw_firmware="sgw.bin", execute=False, initiation=initiation, scheduled_at=scheduled_at
                     )
                 self.assertEqual(raised.exception.status_code, 422)
@@ -698,11 +703,11 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.status(), "pending")
         self.assertEqual(self.database.execute("SELECT sgw_version FROM registered_tbms").fetchone()[0], "1.0")
 
-    async def test_normal_completion_still_updates_versions(self):
+    async def test_normal_completion_does_not_store_removed_versions(self):
         await self.send_device_messages([{"type": "completed", "campaign_id": "campaign-1",
                                          "target_ecu": "SGW", "sgw_version": "2.0"}])
         self.assertEqual(self.status(), "completed")
-        self.assertEqual(self.database.execute("SELECT sgw_version FROM registered_tbms").fetchone()[0], "2.0")
+        self.assertEqual(self.database.execute("SELECT sgw_version FROM registered_tbms").fetchone()[0], "1.0")
 
     async def test_close_only_old_failed_and_stopped_campaigns_by_creation_date(self):
         now = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
@@ -788,8 +793,12 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
                 execution_started_at REAL, last_heartbeat_at REAL, last_progress_at REAL,
                 failed_at REAL, error_code TEXT, error_message TEXT,
                 max_retries INTEGER DEFAULT 0, retry_count INTEGER DEFAULT 0, completed_at REAL, stopped_at REAL,
-                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT, package_name TEXT
+                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT, package_name TEXT,
+                sgw_status TEXT, sgw_erc INTEGER, sgw_report TEXT,
+                attempt_id TEXT, stage TEXT, bytes_sent INTEGER DEFAULT 0, total_bytes INTEGER DEFAULT 0,
+                verified_files TEXT DEFAULT '[]', error_retryable INTEGER, recovery_required INTEGER DEFAULT 0
             );
+            CREATE TABLE device_reports (vin TEXT, message_id TEXT, campaign_id TEXT, PRIMARY KEY(vin, message_id));
             CREATE TABLE campaign_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT, vin TEXT, event_type TEXT,
                 status TEXT, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -1022,10 +1031,15 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recent_page["total"], 1)
         self.assertEqual([item["campaign_id"] for item in recent_page["items"]], ["page-recent"])
 
-    async def test_actual_router_validates_required_parameters(self):
-        status, result = await self.request("POST", "/register_tbm", {"vin": "VIN1"})
+    async def test_actual_router_validates_vin_only_registration(self):
+        status, result = await self.request("POST", "/register_tbm", {})
         self.assertEqual(status, 422)
         self.assertTrue(result["detail"])
+        status, result = await self.request("POST", "/register_tbm", {"vin": "VIN2"})
+        self.assertEqual((status, result["status"]), (200, "success"))
+        status, result = await self.request("GET", "/registered_tbm/VIN2")
+        self.assertEqual(status, 200)
+        self.assertFalse(any("version" in field for field in result))
 
     async def test_packages_lists_only_root_folders_and_reports_github_failures(self):
         from fota_server import packages
@@ -1079,7 +1093,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_package_campaign_validates_folder_ecu_and_rejects_mixed_firmware(self):
         for overrides in (
             {"package_name": "missing"}, {"package_name": "../SGW_Package"}, {"target_ecu": "UNKNOWN"},
-            {"sgw_firmware": "sgw.bin"}, {"sgw_target_version": "2.0"},
+            {"sgw_firmware": "sgw.bin"},
         ):
             with self.subTest(overrides=overrides):
                 status, _ = await self.create_package_campaign(**overrides)
@@ -1095,7 +1109,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 502)
         self.assertEqual(self.database.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0], 0)
 
-    async def test_package_dispatch_contains_only_folder_name_and_receipt_does_not_update_versions(self):
+    async def test_package_dispatch_waits_for_sgw_installation_without_inventing_versions(self):
         for target in ("SGW", "SPAAK", "BOTH"):
             with self.subTest(target=target):
                 self.database.execute("DELETE FROM campaign_events")
@@ -1118,11 +1132,20 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
                     {"type": "completed", "campaign_id": "package-campaign", "target_ecu": target,
                      "sgw_version": "99.0", "spaak_version": "99.0"},
                     {"type": "campaign_ack", "campaign_id": "package-campaign", "package_name": "SGW_Package"},
+                    *self.verified_file_messages(),
+                    {"type": "sgw_status", "campaign_id": "package-campaign", "report": {
+                        "type": "campaign_status", "status": "installing", "erc": 0
+                    }},
+                    {"type": "sgw_status", "campaign_id": "package-campaign", "report": {
+                        "type": "campaign_status", "status": "installed", "erc": 0, "detail": "SGW confirmed"
+                    }},
                     {"type": "heartbeat", "vin": "VIN1"},
                 ], on_approved=execute_online)
-                self.assertEqual([message for message in messages if message["type"] == "campaign"], [{
+                dispatched = [message for message in messages if message["type"] == "campaign"]
+                self.assertEqual(len(dispatched[0]["attempt_id"]), 32)
+                self.assertEqual(dispatched, [{
                     "type": "campaign", "campaign_id": "package-campaign", "campaign_name": "Package receipt",
-                    "target_ecu": target, "package_name": "SGW_Package"
+                    "target_ecu": target, "package_name": "SGW_Package", "attempt_id": dispatched[0]["attempt_id"]
                 }])
                 self.assertEqual(self.database.execute(
                     "SELECT sgw_version, spaak_version FROM registered_tbms WHERE vin='VIN1'"
@@ -1130,12 +1153,72 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.database.execute(
                     "SELECT status, completed_at IS NOT NULL FROM campaigns"
                 ).fetchone(), ("completed", 1))
-                self.assertEqual(self.database.execute(
-                    "SELECT detail FROM campaign_events WHERE event_type='Package Received'"
-                ).fetchone()[0], "Vehicle acknowledged package folder SGW_Package. "
-                                "Receipt only; no download, flashing, or version update.")
+                status, result = await self.request("GET", "/campaign/package-campaign")
+                self.assertEqual(result["sgw_report"], {
+                    "type": "campaign_status", "status": "installed", "erc": 0, "detail": "SGW confirmed"
+                })
+                self.assertEqual((result["sgw_status"], result["sgw_erc"]), ("installed", 0))
                 self.assertTrue(any("PACKAGE_ACK_MISMATCH" in entry for entry in self.state.logs))
-                self.assertTrue(any("PACKAGE_RECEIPT_ONLY" in entry for entry in self.state.logs))
+                self.assertTrue(any("SGW_REPORT_REQUIRED" in entry for entry in self.state.logs))
+
+    async def test_package_ack_waits_and_nonzero_sgw_erc_is_preserved_as_failure(self):
+        await self.create_package_campaign()
+        await self.request("POST", "/campaign/package-campaign/execute")
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {"type": "heartbeat", "vin": "VIN1"},
+            {"type": "campaign_ack", "campaign_id": "package-campaign", "package_name": "SGW_Package"},
+        ])
+        self.assertEqual(self.database.execute("SELECT status, completed_at FROM campaigns").fetchone(),
+                         ("acknowledged", None))
+        invalid = {"type": "campaign_status", "status": "installed", "erc": True}
+        report = {"type": "campaign_status", "status": "installing", "erc": 68,
+                  "campaign_id": "package-campaign", "message": "SGW failure detail"}
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {"type": "sgw_status", "campaign_id": "package-campaign", "report": invalid},
+            {"type": "sgw_status", "campaign_id": "package-campaign", "report": {
+                **report, "campaign_id": "stale-campaign", "erc": 0, "status": "installed"
+            }},
+            {"type": "sgw_status", "campaign_id": "package-campaign", "report": report},
+        ])
+        status, result = await self.request("GET", "/campaign/package-campaign")
+        self.assertEqual((status, result["status"], result["error_code"], result["sgw_erc"]),
+                         (200, "failed", "SGW_ERC_68", 68))
+        self.assertIsNone(result["completed_at"])
+        self.assertEqual(result["sgw_report"], report)
+        self.assertTrue(any(event["detail"] == json.dumps(report, ensure_ascii=True) for event in result["history"]))
+
+    async def test_package_explicit_sgw_failure_with_zero_erc_is_not_success(self):
+        await self.create_package_campaign()
+        await self.request("POST", "/campaign/package-campaign/execute")
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {"type": "heartbeat", "vin": "VIN1"},
+            {"type": "sgw_status", "campaign_id": "package-campaign", "report": {
+                "type": "campaign_status", "status": "failed", "erc": 0
+            }},
+        ])
+        self.assertEqual(self.database.execute(
+            "SELECT status, error_code, sgw_erc, completed_at FROM campaigns"
+        ).fetchone(), ("failed", "SGW_FAILED", 0, None))
+
+    async def test_idle_heartbeat_notice_is_not_sent_during_an_active_campaign(self):
+        await self.create_package_campaign()
+        await self.request("POST", "/campaign/package-campaign/execute")
+        sent = await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {"type": "heartbeat", "vin": "VIN1"},
+            {"type": "heartbeat", "vin": "VIN1"},
+            *self.verified_file_messages(),
+            {"type": "sgw_status", "campaign_id": "package-campaign", "report": {
+                "type": "campaign_status", "status": "installed", "erc": 0
+            }},
+            {"type": "heartbeat", "vin": "VIN1"},
+        ])
+        self.assertEqual([message["type"] for message in sent],
+                         ["challenge", "auth_passed", "approved", "campaign", "campaign_available"])
+        self.assertEqual(sent[-1], {"type": "campaign_available", "campaignAvailable": False})
 
     async def test_scheduled_package_and_retry_keep_the_selected_folder(self):
         scheduled_at = time.time() + 60
@@ -1149,15 +1232,80 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             messages = await self.inventory_session([
                 {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
                 {"type": "heartbeat", "vin": "VIN1"},
-                {"type": "campaign_failed", "campaign_id": "package-campaign", "reason": "temporary worker error"},
+                {"type": "campaign_failed", "campaign_id": "package-campaign",
+                 "error_code": "SGW_UNREACHABLE", "retryable": True, "recovery_required": False},
                 {"type": "heartbeat", "vin": "VIN1"},
                 {"type": "campaign_ack", "campaign_id": "package-campaign", "package_name": "SGW_SPAAK_Package"},
             ])
         campaigns = [message for message in messages if message["type"] == "campaign"]
         self.assertEqual(len(campaigns), 2)
-        self.assertEqual(campaigns[0], campaigns[1])
+        self.assertNotEqual(campaigns[0]["attempt_id"], campaigns[1]["attempt_id"])
+        self.assertEqual({key: value for key, value in campaigns[0].items() if key != "attempt_id"},
+                         {key: value for key, value in campaigns[1].items() if key != "attempt_id"})
         self.assertEqual(campaigns[0]["package_name"], "SGW_SPAAK_Package")
+        self.assertFalse(any(message["type"] == "campaign_available" for message in messages))
+        self.assertEqual(self.database.execute(
+            "SELECT status, sgw_status, sgw_erc, sgw_report FROM campaigns"
+        ).fetchone(), ("acknowledged", None, None, None))
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            *self.verified_file_messages(),
+            {"type": "sgw_status", "campaign_id": "package-campaign", "report": {
+                "type": "campaign_status", "status": "installed", "erc": 0
+            }},
+        ])
         self.assertEqual(self.database.execute("SELECT status, retry_count FROM campaigns").fetchone(), ("completed", 1))
+
+    async def test_durable_reports_are_deduplicated_and_stale_attempts_acknowledged(self):
+        await self.create_package_campaign(max_retries=2)
+        await self.request("POST", "/campaign/package-campaign/execute")
+        event = {"type": "campaign_failed", "campaign_id": "package-campaign",
+                 "message_id": "missing-folder", "error_code": "PACKAGE_NOT_FOUND",
+                 "reason": "Package absent", "retryable": False, "recovery_required": False}
+        sent = await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {"type": "heartbeat", "vin": "VIN1"}, event, event,
+        ])
+        self.assertEqual(sum(message["type"] == "report_ack" for message in sent), 2)
+        row = self.database.execute("SELECT status, error_code, retry_count, recovery_required FROM campaigns").fetchone()
+        self.assertEqual(row, ("failed", "PACKAGE_NOT_FOUND", 0, 0))
+        self.assertEqual(self.database.execute(
+            "SELECT COUNT(*) FROM campaign_events WHERE event_type='Failed'").fetchone()[0], 1)
+        self.database.execute("UPDATE campaigns SET status='sent', attempt_id='new-attempt'")
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {**event, "message_id": "stale-report", "attempt_id": "old-attempt"},
+        ])
+        self.assertEqual(self.database.execute("SELECT status FROM campaigns").fetchone()[0], "sent")
+
+    async def test_premature_install_and_duplicate_stage_do_not_fake_progress_or_retry(self):
+        await self.create_package_campaign(max_retries=2)
+        await self.request("POST", "/campaign/package-campaign/execute")
+        async def check_progress():
+            row = self.database.execute("SELECT status, completed_at FROM campaigns").fetchone()
+            self.assertEqual(row, ("running", None))
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {"type": "heartbeat", "vin": "VIN1"},
+            {"type": "sgw_status", "campaign_id": "package-campaign",
+             "report": {"type": "campaign_status", "status": "installed", "erc": 0}},
+            {"type": "campaign_stage", "campaign_id": "package-campaign", "stage": "waiting_vsp.bin_request"},
+            {"type": "campaign_stage", "campaign_id": "package-campaign", "stage": "waiting_vsp.bin_request"},
+        ], before_disconnect=check_progress)
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+            {"type": "sgw_status", "campaign_id": "package-campaign",
+             "report": {"type": "campaign_status", "status": "failed", "erc": 9}},
+            {"type": "heartbeat", "vin": "VIN1"},
+        ])
+        self.assertEqual(self.database.execute(
+            "SELECT status, retry_count, error_retryable, recovery_required FROM campaigns"
+        ).fetchone(), ("failed", 0, 0, 1))
+
+    def verified_file_messages(self):
+        return [{"type": "sgw_file", "campaign_id": "package-campaign", "report": {
+            "type": "file_ack", "file": name, "ok": True, "erc": 0
+        }} for name in ("vsp.bin", "dp.bin", "sig.bin")]
 
     async def inventory_session(self, messages, before_disconnect=None, on_approved=None):
         events = iter([
@@ -1169,7 +1317,16 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         async def receive():
             nonlocal before_disconnect
             try:
-                return next(events)
+                event = next(events)
+                if event["type"] == "websocket.receive":
+                    data = json.loads(event["text"])
+                    if "campaign_id" in data:
+                        row = self.database.execute("SELECT attempt_id FROM campaigns WHERE campaign_id=?",
+                                                    (data["campaign_id"],)).fetchone()
+                        if row and row[0]:
+                            data.setdefault("attempt_id", row[0])
+                            event["text"] = json.dumps(data)
+                return event
             except StopIteration:
                 if before_disconnect is not None:
                     callback, before_disconnect = before_disconnect, None

@@ -84,10 +84,6 @@ async def get_tbm(
 
     vin,
 
-    sgw_version,
-
-    spaak_version,
-
     inventory,
 
     added_on
@@ -105,7 +101,7 @@ async def get_tbm(
 
     if not row:
 
-        state.add_log(f"[VEHICLE][VIN_NOT_FOUND] version lookup for vin={vin}")
+        state.add_log(f"[VEHICLE][NOT_FOUND] vin={vin}")
 
         return {
             "status": "not_found"
@@ -115,13 +111,9 @@ async def get_tbm(
 
     "vin": row[0],
 
-    "sgw_version": row[1],
+    "inventory": json.loads(row[1]) if row[1] is not None else None,
 
-    "spaak_version": row[2],
-
-    "inventory": json.loads(row[3]) if row[3] is not None else None,
-
-    "added_on": row[4],
+    "added_on": row[2],
 
     "vehicle_connected": vin in state.connected_tbms
 
@@ -150,9 +142,7 @@ async def tbms():
 
 @router.post("/register_tbm")
 async def register_tbm(
-    vin: str,
-    sgw_version: str,
-    spaak_version: str
+    vin: str
 ):
     database.ensure_connection()
     try:
@@ -162,22 +152,16 @@ async def register_tbm(
             INSERT INTO registered_tbms
             (
                 vin,
-                sgw_version,
-                spaak_version,
                 added_on
             )
             VALUES
             (
-                %s,
-                %s,
                 %s,
                 %s
             )
             """,
             (
                 vin,
-                sgw_version,
-                spaak_version,
                 datetime.now(ZoneInfo("Asia/Kolkata"))
             )
         )
@@ -185,7 +169,7 @@ async def register_tbm(
         database.conn.commit()
 
         state.add_log(
-            f"[VEHICLE][REGISTERED] vin={vin} sgw={sgw_version} spaak={spaak_version}"
+            f"[VEHICLE][REGISTERED] vin={vin}"
         )
 
         return {
@@ -211,10 +195,6 @@ async def get_registered_tbms():
 
         vin,
 
-        sgw_version,
-
-        spaak_version,
-
         added_on
 
     FROM registered_tbms
@@ -233,11 +213,7 @@ async def get_registered_tbms():
 
             "vin": row[0],
 
-            "sgw_version": row[1],
-
-            "spaak_version": row[2],
-
-            "added_on": row[3]
+            "added_on": row[1]
 
         })
 
@@ -265,15 +241,11 @@ async def approve(vin: str):
             INSERT INTO registered_tbms
             (
                 vin,
-                sgw_version,
-                spaak_version,
                 added_on,
                 inventory
             )
             VALUES
             (
-                %s,
-                %s,
                 %s,
                 %s,
                 %s
@@ -283,8 +255,6 @@ async def approve(vin: str):
             """,
             (
                 vin,
-                "1.0",
-                "1.0",
                 datetime.now(ZoneInfo("Asia/Kolkata")),
                 json.dumps(state.pending_inventory[vin], ensure_ascii=True)
                 if vin in state.pending_inventory else None

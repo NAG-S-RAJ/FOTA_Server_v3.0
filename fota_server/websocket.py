@@ -16,6 +16,32 @@ from .vehicles import validate_inventory
 router = APIRouter(tags=["Devices"])
 
 
+def validate_sgw_report(report):
+    if not isinstance(report, dict) or report.get("type") != "campaign_status":
+        raise ValueError("Expected campaign_status report")
+    if report.get("status") not in ("received", "installing", "installed", "failed"):
+        raise ValueError("Invalid SGW status")
+    if type(report.get("erc")) is not int or not 0 <= report["erc"] <= 0xFFFFFFFF:
+        raise ValueError("Invalid SGW ERC")
+    if "campaign_id" in report and (
+        not isinstance(report["campaign_id"], str) or not report["campaign_id"]
+    ):
+        raise ValueError("Invalid SGW campaign_id")
+
+
+async def acknowledge_report(websocket, vin, data):
+    message_id = data.get("message_id")
+    if not message_id:
+        return
+    database.cursor.execute(
+        "INSERT INTO device_reports (vin, message_id, campaign_id) VALUES (%s, %s, %s) "
+        "ON CONFLICT (vin, message_id) DO NOTHING",
+        (vin, message_id, data.get("campaign_id"))
+    )
+    database.conn.commit()
+    await websocket.send_text(json.dumps({"type": "report_ack", "message_id": message_id}))
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(
     websocket: WebSocket
@@ -52,30 +78,53 @@ async def websocket_endpoint(
             # Log batches are logged line by line below instead of as one raw message.
             if msg_type not in ("sgw_traffic", "tbm_log"):
                 state.add_log(
-                    f"[WS][RX] vin={vin} {raw}"
+                    f"[WS][RX] vin={vin} type={str(msg_type)[:40]}"
                 )
 
-            if msg_type in ("campaign_ack", "running", "progress", "completed", "checksum_failed", "campaign_failed", "transfer_failed"):
+            durable_report = False
+            if msg_type in ("campaign_ack", "campaign_stage", "sgw_file", "sgw_status", "running", "progress", "completed", "checksum_failed", "campaign_failed", "transfer_failed"):
                 if state.connected_tbms.get(vin) is not websocket:
                     state.add_log(f"[DEVICE][UNAUTHORIZED_MESSAGE] vin={vin} type={msg_type} from unapproved connection ignored")
                     continue
                 database.ensure_connection()
+                message_id = data.get("message_id")
+                if message_id is not None:
+                    if not isinstance(message_id, str) or not 1 <= len(message_id) <= 64:
+                        state.add_log(f"[DEVICE][INVALID_REPORT_ID] vin={vin}")
+                        continue
+                    durable_report = True
+                    database.cursor.execute(
+                        "SELECT message_id FROM device_reports WHERE vin=%s AND message_id=%s",
+                        (vin, message_id)
+                    )
+                    if database.cursor.fetchone() is not None:
+                        await acknowledge_report(websocket, vin, data)
+                        continue
                 database.cursor.execute(
-                    "SELECT status, package_name FROM campaigns WHERE campaign_id=%s AND vin=%s",
+                    "SELECT status, package_name, attempt_id, verified_files FROM campaigns WHERE campaign_id=%s AND vin=%s",
                     (data.get("campaign_id"), vin)
                 )
                 campaign_row = database.cursor.fetchone()
                 if campaign_row is None:
                     state.add_log(f"[DEVICE][CAMPAIGN_NOT_FOUND] vin={vin} type={msg_type} campaign={data.get('campaign_id')}")
+                    if durable_report:
+                        await acknowledge_report(websocket, vin, data)
+                    continue
+                if campaign_row[1] and campaign_row[2] and data.get("attempt_id") != campaign_row[2]:
+                    state.add_log(f"[DEVICE][STALE_ATTEMPT] vin={vin} campaign={data.get('campaign_id')}")
+                    if durable_report:
+                        await acknowledge_report(websocket, vin, data)
                     continue
                 if not is_active_campaign_status(campaign_row[0]):
                     state.add_log(f"[DEVICE][LATE_MESSAGE_IGNORED] vin={vin} type={msg_type} "
                                   f"campaign={data.get('campaign_id')} status={campaign_row[0]}")
+                    if durable_report:
+                        await acknowledge_report(websocket, vin, data)
                     continue
                 campaign_status = campaign_row[0]
                 if campaign_row[1] and msg_type in ("running", "progress", "completed", "checksum_failed", "transfer_failed"):
-                    state.add_log(f"[DEVICE][PACKAGE_RECEIPT_ONLY] vin={vin} campaign={data.get('campaign_id')} "
-                                  f"type={msg_type} ignored; package campaigns only acknowledge receipt")
+                    state.add_log(f"[DEVICE][SGW_REPORT_REQUIRED] vin={vin} campaign={data.get('campaign_id')} "
+                                  f"type={msg_type} ignored; package campaigns require SGW reports")
                     continue
 
             if msg_type == "register_request":
@@ -279,32 +328,148 @@ async def websocket_endpoint(
                     f"[DEVICE][PING] vin={vin} type={msg_type}"
                 )
 
-                await dispatch_waiting_campaigns(vin, websocket)
+                dispatched = await dispatch_waiting_campaigns(vin, websocket)
+                if dispatched is None:
+                    database.cursor.execute(
+                        """
+                        SELECT 1 FROM campaigns WHERE vin=%s AND (
+                            LOWER(status) IN ('waiting_vehicle', 'waiting_retry', 'sent', 'acknowledged',
+                                              'running', 'executing', 'in_progress')
+                            OR LOWER(status) LIKE %s)
+                        """, (vin, "downloading%")
+                    )
+                    if database.cursor.fetchone() is None:
+                        await websocket.send_text(json.dumps({
+                            "type": "campaign_available", "campaignAvailable": False
+                        }))
+
+            elif msg_type == "campaign_stage":
+                stage = data.get("stage")
+                stages = {"connecting_sgw", "sending_json", "waiting_install"}
+                stages.update(f"{prefix}_{name}{suffix}" for name in ("vsp.bin", "dp.bin", "sig.bin")
+                              for prefix, suffix in (("waiting", "_request"), ("sending", ""), ("waiting", "_ack")))
+                sent, total = data.get("bytes_sent", 0), data.get("total_bytes", 0)
+                if (not campaign_row[1] or stage not in stages or type(sent) is not int
+                        or type(total) is not int or not 0 <= sent <= total <= 0x7FFFFFFFFFFFFFFF):
+                    state.add_log(f"[DEVICE][INVALID_STAGE] vin={vin}")
+                    continue
+                database.cursor.execute(
+                    """UPDATE campaigns SET last_progress_at=CASE
+                           WHEN COALESCE(stage, '')<>%s OR COALESCE(bytes_sent, 0)<%s THEN %s
+                           ELSE last_progress_at END,
+                           stage=%s, bytes_sent=%s, total_bytes=%s, status='running'
+                       WHERE campaign_id=%s AND vin=%s AND status=%s""",
+                    (stage, sent, time.time(), stage, sent, total, data["campaign_id"], vin, campaign_status)
+                )
+                database.conn.commit()
+
+            elif msg_type == "sgw_file":
+                report = data.get("report")
+                if (not campaign_row[1] or not isinstance(report, dict)
+                        or report.get("type") not in ("file_request", "file_ack")
+                        or report.get("file") not in ("vsp.bin", "dp.bin", "sig.bin")):
+                    state.add_log(f"[SGW][INVALID_FILE_MESSAGE] vin={vin}")
+                    continue
+                verified = json.loads(campaign_row[3] or "[]")
+                if report["type"] == "file_ack":
+                    if (type(report.get("ok")) is not bool or type(report.get("erc")) is not int
+                            or not 0 <= report["erc"] <= 0xFFFFFFFF):
+                        state.add_log(f"[SGW][INVALID_FILE_ACK] vin={vin}")
+                        continue
+                    if report["ok"] and not report["erc"] and report["file"] not in verified:
+                        if report["file"] != ("vsp.bin", "dp.bin", "sig.bin")[len(verified)]:
+                            state.add_log(f"[SGW][OUT_OF_ORDER_ACK] vin={vin}")
+                            continue
+                        verified.append(report["file"])
+                    elif not report["ok"] or report["erc"]:
+                        fail_campaign(data["campaign_id"], vin, campaign_status,
+                                      f"SGW_ERC_{report['erc']}" if report["erc"] else "SGW_FILE_REJECTED",
+                                      f"SGW rejected {report['file']}", time.time(),
+                                      retryable=False, recovery_required=True)
+                database.cursor.execute(
+                    "UPDATE campaigns SET verified_files=%s, sgw_report=%s WHERE campaign_id=%s AND vin=%s",
+                    (json.dumps(verified), json.dumps(report, ensure_ascii=True), data["campaign_id"], vin)
+                )
+                database.conn.commit()
+                rejected = report["type"] == "file_ack" and (not report["ok"] or report["erc"] != 0)
+                record_campaign_event(data["campaign_id"], vin, "SGW File Message", "FAILED" if rejected else "RUNNING",
+                                      json.dumps(report, ensure_ascii=True))
+
+            elif msg_type == "sgw_status":
+                report = data.get("report")
+                try:
+                    validate_sgw_report(report)
+                except ValueError as error:
+                    state.add_log(f"[SGW][INVALID_STATUS] vin={vin} {error}")
+                    continue
+                if not campaign_row[1] or ("campaign_id" in report and report["campaign_id"] != data["campaign_id"]):
+                    state.add_log(f"[SGW][CAMPAIGN_MISMATCH] vin={vin} campaign={data['campaign_id']}")
+                    continue
+                now = time.time()
+                failed = report["erc"] != 0 or report["status"] == "failed"
+                if (report["status"] == "installed" and not failed
+                        and json.loads(campaign_row[3] or "[]") != ["vsp.bin", "dp.bin", "sig.bin"]):
+                    state.add_log(f"[SGW][PREMATURE_INSTALL_STATUS] vin={vin}")
+                    continue
+                target_status = (
+                    campaign_status if failed else "completed" if report["status"] == "installed"
+                    else "running" if report["status"] == "installing" or campaign_status == "running"
+                    else "acknowledged"
+                )
+                database.cursor.execute(
+                    """
+                    UPDATE campaigns SET sgw_status=%s, sgw_erc=%s, sgw_report=%s, status=%s,
+                        last_progress_at=CASE WHEN status<>%s THEN %s ELSE last_progress_at END,
+                        completed_at=CASE WHEN %s='completed' THEN %s ELSE completed_at END
+                    WHERE campaign_id=%s AND vin=%s AND status=%s RETURNING campaign_id
+                    """,
+                    (report["status"], report["erc"], json.dumps(report, ensure_ascii=True), target_status,
+                     target_status, now, target_status, now, data["campaign_id"], vin, campaign_status)
+                )
+                claimed = database.cursor.fetchone()
+                database.conn.commit()
+                if claimed is None:
+                    state.add_log(f"[SGW][STATUS_CHANGED] campaign={data['campaign_id']}; report ignored")
+                    continue
+                record_campaign_event(
+                    data["campaign_id"], vin, f"SGW {report['status'].title()}",
+                    "FAILED" if failed else "SUCCESS" if target_status == "completed" else "RUNNING",
+                    json.dumps(report, ensure_ascii=True)
+                )
+                if failed:
+                    code = f"SGW_ERC_{report['erc']}" if report["erc"] else "SGW_FAILED"
+                    fail_campaign(data["campaign_id"], vin, campaign_status, code,
+                                  f"SGW reported {report['status']}; ERC={report['erc']}", now,
+                                  retryable=False, recovery_required=True)
+                state.add_log(f"[SGW][STATUS] vin={vin} campaign={data['campaign_id']} "
+                              f"status={report['status']} erc={report['erc']}")
 
             elif msg_type == "campaign_ack":
                 if campaign_status.lower() != "sent":
                     state.add_log(f"[DEVICE][ACK_IGNORED] vin={vin} campaign={data['campaign_id']} status={campaign_status}")
+                    if durable_report:
+                        await acknowledge_report(websocket, vin, data)
                     continue
                 if campaign_row[1]:
                     if data.get("package_name") != campaign_row[1]:
                         state.add_log(f"[DEVICE][PACKAGE_ACK_MISMATCH] vin={vin} campaign={data['campaign_id']}")
                         continue
-                    now = time.time()
                     database.cursor.execute(
                         """
-                        UPDATE campaigns SET status='completed', last_progress_at=%s, completed_at=%s
+                        UPDATE campaigns SET status='acknowledged', last_progress_at=%s
                         WHERE campaign_id=%s AND vin=%s AND status='sent'
                         """,
-                        (now, now, data["campaign_id"], vin)
+                        (time.time(), data["campaign_id"], vin)
                     )
                     database.conn.commit()
                     record_campaign_event(
-                        data["campaign_id"], vin, "Package Received", "SUCCESS",
-                        f"Vehicle acknowledged package folder {campaign_row[1]}. "
-                        "Receipt only; no download, flashing, or version update."
+                        data["campaign_id"], vin, "Package Acknowledged", "RUNNING",
+                        f"TBM acknowledged package folder {campaign_row[1]}; awaiting SGW status."
                     )
-                    state.add_log(f"[DEVICE][PACKAGE_RECEIVED] vin={vin} campaign={data['campaign_id']} "
+                    state.add_log(f"[DEVICE][PACKAGE_ACKNOWLEDGED] vin={vin} campaign={data['campaign_id']} "
                                   f"package={campaign_row[1]}")
+                    if durable_report:
+                        await acknowledge_report(websocket, vin, data)
                     continue
 
                 database.ensure_connection()
@@ -393,55 +558,6 @@ async def websocket_endpoint(
 
                 database.ensure_connection()
             
-                if data["target_ecu"] == "SGW":
-                
-                    database.cursor.execute(
-                        """
-                        UPDATE registered_tbms
-                        SET sgw_version=%s
-                        WHERE vin=%s
-                        """,
-                        (
-                            data["sgw_version"],
-                            vin
-                        )
-                    )
-            
-                elif data["target_ecu"] == "SPAAK":
-                
-                    database.cursor.execute(
-                        """
-                        UPDATE registered_tbms
-                        SET spaak_version=%s
-                        WHERE vin=%s
-                        """,
-                        (
-                            data["spaak_version"],
-                            vin
-                        )
-                    )
-            
-                elif data["target_ecu"] == "BOTH":
-                
-                    database.cursor.execute(
-                        """
-                        UPDATE registered_tbms
-                        SET
-                            sgw_version=%s,
-                            spaak_version=%s
-                        WHERE vin=%s
-                        """,
-                        (
-                            data["sgw_version"],
-                            data["spaak_version"],
-                            vin
-                        )
-                    )
-
-                else:
-                    state.add_log(f"[DEVICE][UNKNOWN_TARGET_ECU] vin={vin} campaign={data['campaign_id']} "
-                                  f"target_ecu={data.get('target_ecu')!r}; versions not updated")
-            
                 database.cursor.execute(
                     """
                     UPDATE campaigns
@@ -460,16 +576,12 @@ async def websocket_endpoint(
             
                 database.conn.commit()
 
-                versions = ", ".join(
-                    f"{ecu.upper()} {data[ecu + '_version']}"
-                    for ecu in ("sgw", "spaak") if data.get(ecu + "_version")
-                )
                 record_campaign_event(data["campaign_id"], vin, "Completed", "SUCCESS",
-                                      f"Update installed: {versions or data['target_ecu']}")
+                                      f"Update installed: {data['target_ecu']}")
             
                 state.add_log(
                     f"[DEVICE][COMPLETED] vin={vin} campaign={data['campaign_id']} {data['target_ecu']} "
-                    f"update completed: {versions or '-'}"
+                    "update completed"
                 )
 
             elif msg_type == "checksum_failed":
@@ -485,9 +597,17 @@ async def websocket_endpoint(
                 state.add_log(f"[DEVICE][{msg_type.upper()}] vin={vin} campaign={data['campaign_id']} "
                               f"reason={data.get('reason') or '-'}")
                 database.ensure_connection()
-                fail_campaign(data["campaign_id"], vin, campaign_status, msg_type.upper(),
-                              str(data.get("reason") or "Vehicle reported a deployment failure.")[:1000],
-                              time.time())
+                retryable = data.get("retryable", not bool(campaign_row[1]))
+                recovery = data.get("recovery_required", bool(campaign_row[1]))
+                code = data.get("error_code") or msg_type.upper()
+                if (type(retryable) is not bool or type(recovery) is not bool
+                        or not isinstance(code, str) or not 1 <= len(code) <= 64
+                        or not all(character.isupper() or character.isdigit() or character == "_" for character in code)):
+                    state.add_log(f"[DEVICE][INVALID_FAILURE] vin={vin}")
+                    continue
+                fail_campaign(data["campaign_id"], vin, campaign_status, code,
+                              str(data.get("reason") or "Vehicle reported a deployment failure.")[:300],
+                              time.time(), retryable=retryable, recovery_required=recovery)
 
             elif msg_type == "status_response":
 
@@ -522,6 +642,9 @@ async def websocket_endpoint(
 
             else:
                 state.add_log(f"[WS][UNKNOWN_MESSAGE] vin={vin} type={msg_type!r} ignored")
+
+            if durable_report:
+                await acknowledge_report(websocket, vin, data)
 
     except WebSocketDisconnect as disconnect:
 
