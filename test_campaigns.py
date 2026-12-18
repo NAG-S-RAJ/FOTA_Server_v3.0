@@ -14,7 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 import zipfile
 
@@ -43,10 +43,11 @@ class WebSocketDisconnect(Exception):
 
 
 class TestSocket:
-    def __init__(self, messages=(), fail_send=False):
+    def __init__(self, messages=(), fail_send=False, on_approved=None):
         self.messages = iter(messages)
         self.sent = []
         self.fail_send = fail_send
+        self.on_approved = on_approved
 
     async def accept(self):
         pass
@@ -60,7 +61,10 @@ class TestSocket:
     async def send_text(self, message):
         if self.fail_send:
             raise ConnectionError("Disconnected")
-        self.sent.append(json.loads(message))
+        data = json.loads(message)
+        self.sent.append(data)
+        if data.get("type") == "approved" and self.on_approved is not None:
+            await self.on_approved(self)
 
 
 class DatabaseCursor:
@@ -91,9 +95,19 @@ class SchemaCursor(DatabaseCursor):
         return self.schema_rows if self.schema_rows is not None else super().fetchall()
 
 
-class GithubHTTPError(Exception):
-    def __init__(self, status_code):
-        self.response = SimpleNamespace(status_code=status_code)
+def inventory_fixture():
+    fields = (
+        ("ecu_id", 43, b"\x00\xcb"),
+        ("sgw_serial_number", 45, b"TF1230018P00010"),
+        ("hw_part_number", 60, b"*********************6002JE1905*000***********"),
+        ("sgw_scomo_id", 6, b"SGW20ROWDEV01********************"),
+        ("unified_sw_part_number", 39, b"68541061MM00000000000**********670361274*176656002JY0000*"),
+        ("proxi_model_yr", 96, b"0\x00W\x00    "),
+    )
+    return {
+        name: {"offset": offset, "length": len(raw), "hex": raw.hex(" ").upper(), "ansi": raw.decode("cp1252")}
+        for name, offset, raw in fields
+    }
 
 
 class CampaignTimeoutDecisionTests(unittest.TestCase):
@@ -135,15 +149,15 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
                 execution_started_at REAL, last_heartbeat_at REAL, last_progress_at REAL,
                 failed_at REAL, error_code TEXT, error_message TEXT,
                 max_retries INTEGER DEFAULT 0, retry_count INTEGER DEFAULT 0, completed_at REAL, stopped_at REAL,
-                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT
+                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT, package_name TEXT
             );
             CREATE TABLE campaign_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT, vin TEXT, event_type TEXT,
                 status TEXT, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
-            CREATE TABLE registered_tbms (vin TEXT PRIMARY KEY, sgw_version TEXT, spaak_version TEXT);
+            CREATE TABLE registered_tbms (vin TEXT PRIMARY KEY, sgw_version TEXT, spaak_version TEXT, inventory TEXT);
             INSERT INTO campaigns (campaign_id, vin, status) VALUES ('campaign-1', 'VIN1', 'sent');
-            INSERT INTO registered_tbms VALUES ('VIN1', '1.0', '1.0');
+            INSERT INTO registered_tbms (vin, sgw_version, spaak_version) VALUES ('VIN1', '1.0', '1.0');
         """)
         decorator = lambda route: lambda function: function
         firmware_directory = tempfile.TemporaryDirectory()
@@ -167,9 +181,11 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             "asynccontextmanager": asynccontextmanager, "suppress": suppress,
             "CAMPAIGN_RUNNING_TIMEOUT_SECONDS": 600,
             "os": os, "UPLOAD_FOLDER": firmware_directory.name,
-            "requests": SimpleNamespace(HTTPError=GithubHTTPError),
             "get_sha256": lambda path: "test-checksum"
         }
+        self.namespace["INVENTORY_FIELDS"] = tuple(
+            (name, field["offset"], field["length"]) for name, field in inventory_fixture().items()
+        )
         self.namespace["router"] = self.namespace["app"]
         self.namespace["database"] = SimpleNamespace(
             conn=self.database, cursor=self.namespace["cursor"], ensure_connection=lambda: None,
@@ -177,12 +193,13 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.namespace["state"] = SimpleNamespace(
             connected_tbms=self.namespace["connected_tbms"], pending_tbms=self.namespace["pending_tbms"],
-            pending_auth=self.namespace["pending_auth"], logs=[], add_log=self.namespace["add_log"]
+            pending_auth=self.namespace["pending_auth"], pending_inventory={},
+            logs=[], add_log=self.namespace["add_log"]
         )
         self.namespace["settings"] = SimpleNamespace(
             AUTH_SECRET="secret", UPLOAD_FOLDER=firmware_directory.name,
             CAPTURE_FOLDER=firmware_directory.name,
-            PUBLIC_URL="https://fota-server-v2-0.onrender.com",
+            PUBLIC_URL="https://fota-server-v3-0.onrender.com",
             CAMPAIGN_ACK_TIMEOUT_SECONDS=600, CAMPAIGN_RUNNING_TIMEOUT_SECONDS=600,
             CAMPAIGN_WATCHDOG_INTERVAL_SECONDS=5, CAMPAIGN_RETRY_DELAY_SECONDS=30,
             CAMPAIGN_MAX_RETRIES=10, CAMPAIGN_AUTO_CLOSE_DAYS=30
@@ -190,11 +207,12 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         self.namespace["storage"] = SimpleNamespace(get_sha256=self.namespace["get_sha256"])
         load_server_functions(self.namespace, {
             "stop_campaign", "websocket_endpoint", "campaign", "execute_campaign", "get_campaigns",
-            "migrate_spaak_schema", "normalize_latest_firmware", "firmware_history", "version_key",
+            "migrate_spaak_schema",
             "is_active_campaign_status", "campaign_timeout_error", "initialize_campaign_timers", "expire_stalled_campaigns",
             "close_expired_campaigns",
             "campaign_progress_value", "campaign_lifespan", "campaign_payload", "fail_campaign", "campaign_watchdog",
-            "dispatch_waiting_campaigns", "record_campaign_event", "format_epoch", "start_scheduled_campaigns"
+            "dispatch_waiting_campaigns", "record_campaign_event", "format_epoch", "start_scheduled_campaigns",
+            "validate_inventory",
         })
 
     def status(self):
@@ -255,17 +273,18 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_create_execute_stop_lifecycle(self):
-        socket = TestSocket()
-        self.namespace["connected_tbms"]["VIN1"] = socket
         self.assertEqual((await self.create_draft())["status"], "created")
-        self.assertEqual(socket.sent, [])
+        self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
         with self.assertRaises(HTTPException) as raised:
             await self.namespace["stop_campaign"]("draft-1")
         self.assertEqual(raised.exception.status_code, 409)
-        result = await self.namespace["execute_campaign"]("draft-1")
-        self.assertEqual(result["status"], "sent")
-        self.assertEqual(socket.sent[0]["type"], "campaign")
-        self.assertEqual(socket.sent[0]["sgw_firmware"], "sgw.bin")
+        async def execute(socket):
+            result = await self.namespace["execute_campaign"]("draft-1")
+            self.assertEqual(result["status"], "waiting_vehicle")
+            self.assertFalse(any(message["type"] == "campaign" for message in socket.sent))
+        socket = await self.send_device_messages([{"type": "heartbeat"}], on_approved=execute)
+        self.assertEqual(socket.sent[-1]["type"], "campaign")
+        self.assertEqual(socket.sent[-1]["sgw_firmware"], "sgw.bin")
         result = await self.namespace["stop_campaign"]("draft-1")
         self.assertEqual(result["status"], "stopped")
         with self.assertRaises(HTTPException) as raised:
@@ -283,9 +302,9 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             await self.namespace["execute_campaign"]("draft-1")
         self.assertEqual(raised.exception.status_code, 409)
         authentication = [
-            {"type": "register_request", "vin": "VIN1"},
+            {"type": "register_request", "vin": "VIN1", "inventory": inventory_fixture()},
             {"type": "auth_response", "vin": "VIN1", "response": hashlib.sha256(b"challengesecret").hexdigest()},
-            {"type": "heartbeat"}
+            {"type": "heartbeat", "vin": "VIN1", "inventory": inventory_fixture()}
         ]
         socket = TestSocket(authentication)
         await self.namespace["websocket_endpoint"](socket)
@@ -303,13 +322,15 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_duplicate_execution_sends_only_once(self):
         await self.create_draft()
-        socket = TestSocket()
-        self.namespace["connected_tbms"]["VIN1"] = socket
-        await self.namespace["execute_campaign"]("draft-1")
-        with self.assertRaises(HTTPException) as raised:
+        self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
+        async def execute(socket):
             await self.namespace["execute_campaign"]("draft-1")
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(len(socket.sent), 1)
+            with self.assertRaises(HTTPException) as raised:
+                await self.namespace["execute_campaign"]("draft-1")
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertFalse(any(message["type"] == "campaign" for message in socket.sent))
+        socket = await self.send_device_messages([{"type": "heartbeat"}, {"type": "heartbeat"}], on_approved=execute)
+        self.assertEqual(sum(message["type"] == "campaign" for message in socket.sent), 1)
 
     async def test_duplicate_draft_rejected(self):
         await self.create_draft()
@@ -337,15 +358,15 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after_execution, created_at)
 
     async def test_spaak_campaign_execution_and_completion(self):
+        self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
         result = await self.namespace["campaign"](
             campaign_id="spaak-campaign", vin="VIN1", campaign_name="SPAAK update",
             spaak_target_version="3.0", spaak_firmware="spaak.bin", execute=False
         )
         self.assertEqual(result["status"], "created")
-        socket = TestSocket()
-        self.namespace["connected_tbms"]["VIN1"] = socket
         await self.namespace["execute_campaign"]("spaak-campaign")
-        payload = socket.sent[0]
+        socket = await self.send_device_messages([{"type": "heartbeat"}])
+        payload = socket.sent[-1]
         self.assertEqual(payload["target_ecu"], "SPAAK")
         self.assertEqual(payload["spaak_target_version"], "3.0")
         self.assertEqual(payload["spaak_firmware"], "spaak.bin")
@@ -366,34 +387,20 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         row = self.database.execute("SELECT target_ecu, spaak_target_version, spaak_firmware FROM campaigns").fetchone()
         self.assertEqual(row, ("SPAAK", "2.0", "existing.bin"))
 
-    async def test_legacy_firmware_metadata_is_exposed_as_spaak(self):
-        result = self.namespace["normalize_latest_firmware"]({
-            "BCM": {"file": "BCM_v2.0.bin", "path": "firmware/BCM/BCM_v2.0.bin"}
-        })
-        self.assertNotIn("BCM", result)
-        self.assertEqual(result["SPAAK"]["file"], "SPAAK_v2.0.bin")
-        self.assertEqual(result["SPAAK"]["path"], "firmware/BCM/BCM_v2.0.bin")
-
-    async def test_firmware_history_includes_new_and_existing_spaak_releases(self):
-        def github_list(path):
-            if path == "firmware/SGW":
-                raise GithubHTTPError(404)
-            filename = "SPAAK_v3.0.bin" if path == "firmware/SPAAK" else "BCM_v2.0.bin"
-            return [{"type": "file", "name": filename, "download_url": "https://example.test/firmware"}]
-        self.namespace["github_list"] = github_list
-        history = await self.namespace["firmware_history"]()
-        self.assertEqual([item["ecu"] for item in history], ["SPAAK", "SPAAK"])
-        self.assertEqual([item["file"] for item in history], ["SPAAK_v3.0.bin", "SPAAK_v2.0.bin"])
-        self.assertEqual(history[-1]["path"], "firmware/BCM/BCM_v2.0.bin")
-
-    async def send_device_messages(self, messages):
+    async def send_device_messages(self, messages, on_approved=None):
         authentication = [
-            {"type": "register_request", "vin": "VIN1"},
+            {"type": "register_request", "vin": "VIN1", "inventory": inventory_fixture()},
             {"type": "auth_response", "vin": "VIN1",
              "response": hashlib.sha256(b"challengesecret").hexdigest()}
         ]
-        socket = TestSocket(authentication + messages)
+        messages = [
+            {"vin": "VIN1", "inventory": inventory_fixture(), **message}
+            if message["type"] in ("heartbeat", "campaign_request") else message
+            for message in messages
+        ]
+        socket = TestSocket(authentication + messages, on_approved=on_approved)
         await self.namespace["websocket_endpoint"](socket)
+        return socket
 
     async def test_late_messages_cannot_reopen_stopped_campaign(self):
         self.database.execute("UPDATE campaigns SET status='stopped'")
@@ -437,6 +444,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         self.namespace["connected_tbms"]["VIN1"] = socket
         await self.namespace["execute_campaign"]("retry-1")
         self.namespace["connected_tbms"].clear()
+        await self.send_device_messages([{"type": "heartbeat"}])
         await self.send_device_messages([{"type": "campaign_failed", "campaign_id": "retry-1", "reason": "Download failed"}])
         self.assertEqual(self.status(), "waiting_retry")
         self.database.execute("UPDATE campaigns SET failed_at=1")
@@ -448,7 +456,9 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         await self.send_device_messages([{"type": "campaign_failed", "campaign_id": "retry-1"}])
         self.assertEqual(self.database.execute("SELECT status, retry_count FROM campaigns").fetchone(), ("failed", 2))
         history = [row[0] for row in self.database.execute("SELECT event_type FROM campaign_events ORDER BY id")]
-        self.assertEqual(history[:3], ["Campaign Created", "Campaign Sent", "Failed - Waiting for Retry"])
+        self.assertEqual(history[:4], [
+            "Campaign Created", "Waiting for Vehicle VIN Ping", "Campaign Sent", "Failed - Waiting for Retry"
+        ])
         self.assertIn("Retry 2 Triggered", history)
         self.assertEqual(history[-1], "Failed")
 
@@ -488,8 +498,11 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.sent, [])
         self.database.execute("UPDATE campaigns SET scheduled_at=?", (time.time() - 1,))
         started = await self.namespace["start_scheduled_campaigns"]()
-        self.assertEqual(started, [{"campaign_id": "mode-1", "status": "sent"}])
-        self.assertEqual((self.status(), socket.sent[0]["type"]), ("sent", "campaign"))
+        self.assertEqual(started, [{"campaign_id": "mode-1", "status": "waiting_vehicle"}])
+        self.assertEqual(socket.sent, [])
+        self.namespace["connected_tbms"].clear()
+        socket = await self.send_device_messages([{"type": "heartbeat"}])
+        self.assertEqual((self.status(), socket.sent[-1]["type"]), ("sent", "campaign"))
 
     async def test_scheduled_campaign_waits_for_offline_vehicle_ping(self):
         await self.create_mode_campaign("scheduled", time.time() + 3600)
@@ -566,11 +579,17 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         failures = await self.namespace["expire_stalled_campaigns"](1600)
         self.assertEqual(failures[0]["error_code"], "HEARTBEAT_TIMEOUT")
 
-    async def test_execution_starts_persistent_timeout_timers(self):
+    async def test_dispatch_starts_persistent_timeout_timers_after_inventory_ping(self):
         await self.create_draft()
+        self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
         self.assertIsNone(self.database.execute("SELECT execution_started_at FROM campaigns WHERE campaign_id='draft-1'").fetchone()[0])
         self.namespace["connected_tbms"]["VIN1"] = TestSocket()
         await self.namespace["execute_campaign"]("draft-1")
+        self.assertEqual(self.database.execute(
+            "SELECT execution_started_at, last_heartbeat_at, last_progress_at FROM campaigns WHERE campaign_id='draft-1'"
+        ).fetchone(), (None, None, None))
+        self.namespace["connected_tbms"].clear()
+        await self.send_device_messages([{"type": "heartbeat"}])
         started, heartbeat_at, progress_at = self.database.execute(
             "SELECT execution_started_at, last_heartbeat_at, last_progress_at FROM campaigns WHERE campaign_id='draft-1'"
         ).fetchone()
@@ -769,14 +788,17 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
                 execution_started_at REAL, last_heartbeat_at REAL, last_progress_at REAL,
                 failed_at REAL, error_code TEXT, error_message TEXT,
                 max_retries INTEGER DEFAULT 0, retry_count INTEGER DEFAULT 0, completed_at REAL, stopped_at REAL,
-                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT
+                initiation TEXT DEFAULT 'immediate', scheduled_at REAL, description TEXT, package_name TEXT
             );
             CREATE TABLE campaign_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT, vin TEXT, event_type TEXT,
                 status TEXT, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
-            CREATE TABLE registered_tbms (vin TEXT PRIMARY KEY, sgw_version TEXT, spaak_version TEXT, added_on TEXT);
-            INSERT INTO registered_tbms VALUES ('VIN1', '1.0', '1.0', '2026-11-06T09:00:00Z');
+            CREATE TABLE registered_tbms (
+                vin TEXT PRIMARY KEY, sgw_version TEXT, spaak_version TEXT, added_on TEXT, inventory TEXT
+            );
+            INSERT INTO registered_tbms (vin, sgw_version, spaak_version, added_on)
+            VALUES ('VIN1', '1.0', '1.0', '2026-11-06T09:00:00Z');
         """)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -789,6 +811,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(config, "CAPTURE_FOLDER", str(Path(directory.name) / "captures")),
             patch.object(state, "pending_auth", {}),
             patch.object(state, "pending_tbms", {}),
+            patch.object(state, "pending_inventory", {}),
             patch.object(state, "connected_tbms", {}),
             patch.object(state, "logs", []),
             patch.object(state, "add_log", lambda message: state.logs.append(message)),
@@ -846,9 +869,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             ("delete", "/registered_tbm/{vin}"), ("post", "/register_tbm"),
             ("post", "/approve/{vin}"), ("post", "/reject/{vin}"),
             ("post", "/upload"), ("get", "/files/{filename}"),
-            ("get", "/github_test"), ("post", "/upload_firmware"),
-            ("get", "/latest_firmware"), ("get", "/firmware_history"),
-            ("get", "/download_firmware")
+            ("get", "/packages")
         }
         actual = {(method, path) for path, methods in self.app.openapi()["paths"].items() for method in methods}
         self.assertEqual(actual, expected)
@@ -937,8 +958,8 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         socket = TestSocket()
         self.state.connected_tbms["VIN1"] = socket
         status, result = await self.request("POST", "/campaign/http-campaign/execute")
-        self.assertEqual((status, result["status"]), (200, "sent"))
-        self.assertEqual(socket.sent[0]["campaign_id"], "http-campaign")
+        self.assertEqual((status, result["status"]), (200, "waiting_vehicle"))
+        self.assertEqual(socket.sent, [])
         status, result = await self.request("POST", "/campaign/http-campaign/stop")
         self.assertEqual((status, result["status"]), (200, "stopped"))
         self.assertEqual(socket.sent[-1]["type"], "stop_campaign")
@@ -947,7 +968,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         status, result = await self.request("GET", "/campaign/http-campaign")
         self.assertEqual((status, result["status"]), (200, "stopped"))
         self.assertEqual([event["event_type"] for event in result["history"]],
-                         ["Stopped", "Campaign Sent", "Campaign Created"])
+                         ["Stopped", "Waiting for Vehicle VIN Ping", "Campaign Created"])
         status, result = await self.request("GET", "/campaign/missing")
         self.assertEqual(status, 404)
         status, result = await self.request("GET", "/logs")
@@ -1006,6 +1027,385 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 422)
         self.assertTrue(result["detail"])
 
+    async def test_packages_lists_only_root_folders_and_reports_github_failures(self):
+        from fota_server import packages
+        response = Mock()
+        response.json.return_value = [
+            {"type": "file", "name": "Readme.md"},
+            {"type": "dir", "name": "SGW_SPAAK_Package"},
+            {"type": "dir", "name": "SGW_Package"},
+        ]
+        for token in (None, "test-package-token"):
+            with self.subTest(authenticated=bool(token)), \
+                    patch.object(self.settings, "GITHUB_TOKEN", token), \
+                    patch.object(packages.requests, "get", return_value=response) as get:
+                self.assertEqual(await self.request("GET", "/packages"),
+                                 (200, {"packages": ["SGW_Package", "SGW_SPAAK_Package"]}))
+                self.assertEqual(get.call_args.args[0],
+                                 f"https://api.github.com/repos/{self.settings.PACKAGE_REPOSITORY}/contents/")
+                self.assertEqual(get.call_args.kwargs["timeout"], 15)
+                expected_headers = {"Accept": "application/vnd.github+json"}
+                if token:
+                    expected_headers["Authorization"] = f"Bearer {token}"
+                self.assertEqual(get.call_args.kwargs["headers"], expected_headers)
+        with patch.object(packages.requests, "get", side_effect=packages.requests.Timeout("timed out")):
+            status, result = await self.request("GET", "/packages")
+        self.assertEqual(status, 502)
+        self.assertIn("Unable to load", result["detail"])
+        for entries in ({}, [{"type": "dir"}]):
+            response.json.return_value = entries
+            with self.subTest(entries=entries), patch.object(packages.requests, "get", return_value=response):
+                self.assertEqual((await self.request("GET", "/packages"))[0], 502)
+
+    async def test_firmware_repository_endpoints_are_removed(self):
+        for method, path in (
+            ("GET", "/github_test"), ("POST", "/upload_firmware"),
+            ("GET", "/latest_firmware"), ("GET", "/firmware_history"), ("GET", "/download_firmware"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual((await self.request(method, path))[0], 404)
+
+    async def create_package_campaign(self, target_ecu="SGW", **overrides):
+        parameters = {
+            "campaign_id": "package-campaign", "vin": "VIN1", "campaign_name": "Package receipt",
+            "target_ecu": target_ecu, "package_name": "SGW_Package", "execute": "false",
+            **overrides
+        }
+        with patch.object(self.campaigns, "get_packages", return_value={
+            "packages": ["SGW_Package", "SGW_SPAAK_Package"]
+        }):
+            return await self.request("POST", "/campaign", parameters)
+
+    async def test_package_campaign_validates_folder_ecu_and_rejects_mixed_firmware(self):
+        for overrides in (
+            {"package_name": "missing"}, {"package_name": "../SGW_Package"}, {"target_ecu": "UNKNOWN"},
+            {"sgw_firmware": "sgw.bin"}, {"sgw_target_version": "2.0"},
+        ):
+            with self.subTest(overrides=overrides):
+                status, _ = await self.create_package_campaign(**overrides)
+                self.assertEqual(status, 422)
+        status, result = await self.create_package_campaign(package_name="")
+        self.assertEqual((status, result["code"]), (200, "PACKAGE_REQUIRED"))
+        with patch.object(self.campaigns, "get_packages", side_effect=
+                          self.campaigns.HTTPException(status_code=502, detail="GitHub unavailable")):
+            status, _ = await self.request("POST", "/campaign", {
+                "campaign_id": "package-campaign", "vin": "VIN1", "campaign_name": "Package",
+                "target_ecu": "SGW", "package_name": "SGW_Package", "execute": "false"
+            })
+        self.assertEqual(status, 502)
+        self.assertEqual(self.database.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0], 0)
+
+    async def test_package_dispatch_contains_only_folder_name_and_receipt_does_not_update_versions(self):
+        for target in ("SGW", "SPAAK", "BOTH"):
+            with self.subTest(target=target):
+                self.database.execute("DELETE FROM campaign_events")
+                self.database.execute("DELETE FROM campaigns")
+                status, result = await self.create_package_campaign(target)
+                self.assertEqual((status, result["status"]), (200, "created"))
+                for path in ("/campaigns", "/campaigns/page", "/campaign/package-campaign"):
+                    status, result = await self.request("GET", path)
+                    record = result[0] if isinstance(result, list) else result["items"][0] if "items" in result else result
+                    self.assertEqual((status, record["package_name"]), (200, "SGW_Package"))
+                async def execute_online():
+                    status, result = await self.request("POST", "/campaign/package-campaign/execute")
+                    self.assertEqual((status, result["status"]), (200, "waiting_vehicle"))
+
+                messages = await self.inventory_session([
+                    {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+                    {"type": "heartbeat", "vin": "OTHER"},
+                    {"type": "heartbeat", "vin": "VIN1"},
+                    {"type": "campaign_ack", "campaign_id": "package-campaign", "package_name": "wrong"},
+                    {"type": "completed", "campaign_id": "package-campaign", "target_ecu": target,
+                     "sgw_version": "99.0", "spaak_version": "99.0"},
+                    {"type": "campaign_ack", "campaign_id": "package-campaign", "package_name": "SGW_Package"},
+                    {"type": "heartbeat", "vin": "VIN1"},
+                ], on_approved=execute_online)
+                self.assertEqual([message for message in messages if message["type"] == "campaign"], [{
+                    "type": "campaign", "campaign_id": "package-campaign", "campaign_name": "Package receipt",
+                    "target_ecu": target, "package_name": "SGW_Package"
+                }])
+                self.assertEqual(self.database.execute(
+                    "SELECT sgw_version, spaak_version FROM registered_tbms WHERE vin='VIN1'"
+                ).fetchone(), ("1.0", "1.0"))
+                self.assertEqual(self.database.execute(
+                    "SELECT status, completed_at IS NOT NULL FROM campaigns"
+                ).fetchone(), ("completed", 1))
+                self.assertEqual(self.database.execute(
+                    "SELECT detail FROM campaign_events WHERE event_type='Package Received'"
+                ).fetchone()[0], "Vehicle acknowledged package folder SGW_Package. "
+                                "Receipt only; no download, flashing, or version update.")
+                self.assertTrue(any("PACKAGE_ACK_MISMATCH" in entry for entry in self.state.logs))
+                self.assertTrue(any("PACKAGE_RECEIPT_ONLY" in entry for entry in self.state.logs))
+
+    async def test_scheduled_package_and_retry_keep_the_selected_folder(self):
+        scheduled_at = time.time() + 60
+        status, result = await self.create_package_campaign(
+            "BOTH", package_name="SGW_SPAAK_Package", initiation="scheduled", scheduled_at=scheduled_at, max_retries=1
+        )
+        self.assertEqual((status, result["status"]), (200, "scheduled"))
+        self.assertEqual(await self.campaigns.start_scheduled_campaigns(scheduled_at),
+                         [{"campaign_id": "package-campaign", "status": "waiting_vehicle"}])
+        with patch.object(self.settings, "CAMPAIGN_RETRY_DELAY_SECONDS", 0):
+            messages = await self.inventory_session([
+                {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication(),
+                {"type": "heartbeat", "vin": "VIN1"},
+                {"type": "campaign_failed", "campaign_id": "package-campaign", "reason": "temporary worker error"},
+                {"type": "heartbeat", "vin": "VIN1"},
+                {"type": "campaign_ack", "campaign_id": "package-campaign", "package_name": "SGW_SPAAK_Package"},
+            ])
+        campaigns = [message for message in messages if message["type"] == "campaign"]
+        self.assertEqual(len(campaigns), 2)
+        self.assertEqual(campaigns[0], campaigns[1])
+        self.assertEqual(campaigns[0]["package_name"], "SGW_SPAAK_Package")
+        self.assertEqual(self.database.execute("SELECT status, retry_count FROM campaigns").fetchone(), ("completed", 1))
+
+    async def inventory_session(self, messages, before_disconnect=None, on_approved=None):
+        events = iter([
+            {"type": "websocket.connect"},
+            *({"type": "websocket.receive", "text": json.dumps(message)} for message in messages),
+        ])
+        sent = []
+
+        async def receive():
+            nonlocal before_disconnect
+            try:
+                return next(events)
+            except StopIteration:
+                if before_disconnect is not None:
+                    callback, before_disconnect = before_disconnect, None
+                    await callback()
+                return {"type": "websocket.disconnect", "code": 1000}
+
+        async def send(message):
+            sent.append(message)
+            if (message["type"] == "websocket.send"
+                    and json.loads(message["text"]).get("type") == "approved"
+                    and on_approved is not None):
+                await on_approved()
+
+        scope = {
+            "type": "websocket", "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "scheme": "ws", "path": "/ws", "raw_path": b"/ws", "query_string": b"",
+            "root_path": "", "headers": [(b"host", b"testserver")], "subprotocols": [],
+            "client": ("127.0.0.1", 1234), "server": ("testserver", 80)
+        }
+        with patch.object(self.websocket_module.secrets, "token_hex", return_value="challenge"):
+            await self.app(scope, receive, send)
+        return [json.loads(message["text"]) for message in sent if message["type"] == "websocket.send"]
+
+    def inventory_authentication(self, vin="VIN1"):
+        return {
+            "type": "auth_response", "vin": vin,
+            "response": hashlib.sha256(("challenge" + self.settings.AUTH_SECRET).encode()).hexdigest()
+        }
+
+    async def create_inventory_campaign(self, vin="VIN1"):
+        status, result = await self.request("POST", "/campaign", {
+            "campaign_id": "inventory-campaign", "vin": vin, "campaign_name": "Inventory gated",
+            "sgw_target_version": "2.0", "sgw_firmware": "sgw.bin", "execute": "false",
+        })
+        self.assertEqual((status, result["status"]), (200, "created"))
+
+    async def test_online_execute_waits_for_next_matching_vin_ping_on_same_socket(self):
+        await self.create_inventory_campaign()
+
+        async def execute_online():
+            self.assertIn("VIN1", self.state.connected_tbms)
+            status, result = await self.request("POST", "/campaign/inventory-campaign/execute")
+            self.assertEqual((status, result["status"]), (200, "waiting_vehicle"))
+            self.assertEqual(self.database.execute(
+                "SELECT execution_started_at, last_heartbeat_at, last_progress_at FROM campaigns"
+            ).fetchone(), (None, None, None))
+
+        inventory = inventory_fixture()
+        messages = await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1", "inventory": inventory},
+            self.inventory_authentication(),
+            {"type": "heartbeat", "vin": "VIN1"},
+            {"type": "heartbeat", "vin": "VIN1"},
+        ], on_approved=execute_online)
+        campaigns = [message for message in messages if message["type"] == "campaign"]
+        self.assertEqual(len(campaigns), 1)
+        self.assertEqual(campaigns[0]["campaign_id"], "inventory-campaign")
+        status, result = await self.request("GET", "/campaign/inventory-campaign")
+        self.assertEqual((status, result["status"]), (200, "sent"))
+        self.assertIsNotNone(result["execution_started_at"])
+
+    async def test_missing_or_nonmatching_vin_pings_cannot_dispatch(self):
+        pings = [
+            {"type": "heartbeat", "vin": "OTHER", "inventory": inventory_fixture()},
+            {"type": "heartbeat", "inventory": inventory_fixture()},
+            {"type": "campaign_request", "vin": "OTHER"},
+            {"type": "campaign_request"},
+        ]
+        for ping in pings:
+            with self.subTest(ping=ping):
+                self.database.execute("DELETE FROM campaign_events")
+                self.database.execute("DELETE FROM campaigns")
+                await self.create_inventory_campaign()
+
+                async def execute_online():
+                    status, result = await self.request("POST", "/campaign/inventory-campaign/execute")
+                    self.assertEqual((status, result["status"]), (200, "waiting_vehicle"))
+
+                messages = await self.inventory_session([
+                    {"type": "register_request", "vin": "VIN1", "inventory": inventory_fixture()},
+                    self.inventory_authentication(),
+                    ping,
+                ], on_approved=execute_online)
+                self.assertFalse(any(message["type"] == "campaign" for message in messages))
+                self.assertEqual(self.database.execute(
+                    "SELECT status, execution_started_at FROM campaigns"
+                ).fetchone(), ("waiting_vehicle", None))
+    async def test_matching_vin_dispatch_does_not_depend_on_inventory_parameters(self):
+        changed_inventory = inventory_fixture()
+        changed_inventory["sgw_serial_number"]["ansi"] = "TF1230018P00011"
+        changed_inventory["sgw_serial_number"]["hex"] = b"TF1230018P00011".hex(" ").upper()
+        pings = [
+            {"type": "heartbeat", "vin": "VIN1"},
+            {"type": "heartbeat", "vin": "VIN1", "inventory": {}},
+            {"type": "heartbeat", "vin": "VIN1", "inventory": changed_inventory},
+            {"type": "campaign_request", "vin": "VIN1"},
+        ]
+        for include_inventory in (True, False):
+            for ping in pings:
+                with self.subTest(include_registration_inventory=include_inventory, ping=ping):
+                    self.database.execute("DELETE FROM campaign_events")
+                    self.database.execute("DELETE FROM campaigns")
+                    await self.create_inventory_campaign()
+
+                    async def execute_online():
+                        status, result = await self.request("POST", "/campaign/inventory-campaign/execute")
+                        self.assertEqual((status, result["status"]), (200, "waiting_vehicle"))
+
+                    registration = {"type": "register_request", "vin": "VIN1"}
+                    if include_inventory:
+                        registration["inventory"] = inventory_fixture()
+                    messages = await self.inventory_session([
+                        registration, self.inventory_authentication(), ping,
+                    ], on_approved=execute_online)
+                    campaigns = [message for message in messages if message["type"] == "campaign"]
+                    self.assertEqual(len(campaigns), 1)
+                    self.assertEqual(campaigns[0]["campaign_id"], "inventory-campaign")
+
+    async def test_matching_vin_ping_defers_dispatch_while_vin_is_busy(self):
+        await self.create_inventory_campaign()
+        await self.request("POST", "/campaign/inventory-campaign/execute")
+        self.database.execute(
+            "INSERT INTO campaigns (campaign_id,vin,status) VALUES ('active-campaign','VIN1','running')"
+        )
+        for busy in (True, False):
+            if not busy:
+                self.database.execute("UPDATE campaigns SET status='completed' WHERE campaign_id='active-campaign'")
+            messages = await self.inventory_session([
+                {"type": "register_request", "vin": "VIN1", "inventory": inventory_fixture()},
+                self.inventory_authentication(),
+                {"type": "heartbeat", "vin": "VIN1", "inventory": inventory_fixture()},
+            ])
+            self.assertEqual(sum(message["type"] == "campaign" for message in messages), int(not busy))
+            self.assertEqual(self.database.execute(
+                "SELECT status FROM campaigns WHERE campaign_id='inventory-campaign'"
+            ).fetchone()[0], "waiting_vehicle" if busy else "sent")
+
+    async def test_inventory_ping_dispatches_only_campaigns_for_that_vin(self):
+        self.database.execute(
+            "INSERT INTO registered_tbms (vin,sgw_version,spaak_version) VALUES ('VIN2','1.0','1.0')"
+        )
+        await self.create_inventory_campaign("VIN2")
+        await self.request("POST", "/campaign/inventory-campaign/execute")
+        for vin in ("VIN1", "VIN2"):
+            messages = await self.inventory_session([
+                {"type": "register_request", "vin": vin, "inventory": inventory_fixture()},
+                self.inventory_authentication(vin),
+                {"type": "heartbeat", "vin": vin, "inventory": inventory_fixture()},
+            ])
+            campaigns = [message for message in messages if message["type"] == "campaign"]
+            self.assertEqual(len(campaigns), int(vin == "VIN2"))
+            self.assertEqual(self.database.execute("SELECT status FROM campaigns").fetchone()[0],
+                             "sent" if vin == "VIN2" else "waiting_vehicle")
+
+    async def test_authenticated_inventory_persists_and_refreshes_in_vehicle_details(self):
+        inventory = inventory_fixture()
+        for serial in ("TF1230018P00010", "TF1230018P00011"):
+            inventory["sgw_serial_number"]["ansi"] = serial
+            inventory["sgw_serial_number"]["hex"] = serial.encode("ascii").hex(" ").upper()
+            messages = await self.inventory_session([
+                {"type": "register_request", "vin": "VIN1", "inventory": inventory},
+                self.inventory_authentication()
+            ])
+            self.assertEqual([message["type"] for message in messages], ["challenge", "auth_passed", "approved"])
+            status, details = await self.request("GET", "/registered_tbm/VIN1")
+            self.assertEqual(status, 200)
+            self.assertEqual(details["inventory"], inventory)
+            self.assertFalse(details["vehicle_connected"])
+            stored = self.database.execute("SELECT inventory FROM registered_tbms WHERE vin='VIN1'").fetchone()[0]
+            self.assertNotIn("\x00", stored)
+            self.assertIn("\\u0000", stored)
+
+    async def test_pending_inventory_saved_on_operator_approval(self):
+        inventory = inventory_fixture()
+
+        async def approve_pending():
+            self.assertEqual(self.state.pending_inventory["NEWVIN"], inventory)
+            self.assertIsNone(self.database.execute(
+                "SELECT vin FROM registered_tbms WHERE vin='NEWVIN'"
+            ).fetchone())
+            with patch.object(self.vehicles, "ZoneInfo", return_value=timezone.utc):
+                status, result = await self.request("POST", "/approve/NEWVIN")
+            self.assertEqual((status, result["status"]), (200, "approved"))
+            self.assertNotIn("NEWVIN", self.state.pending_inventory)
+            status, details = await self.request("GET", "/registered_tbm/NEWVIN")
+            self.assertEqual((status, details["inventory"]), (200, inventory))
+            self.assertTrue(details["vehicle_connected"])
+
+        await self.inventory_session([
+            {"type": "register_request", "vin": "NEWVIN", "inventory": inventory},
+            self.inventory_authentication("NEWVIN"),
+        ], approve_pending)
+        _, details = await self.request("GET", "/registered_tbm/NEWVIN")
+        self.assertEqual(details["inventory"], inventory)
+        self.assertFalse(details["vehicle_connected"])
+
+    async def test_invalid_or_unauthenticated_inventory_cannot_replace_stored_details(self):
+        inventory = inventory_fixture()
+        self.database.execute("UPDATE registered_tbms SET inventory=?", (json.dumps(inventory),))
+        invalid = inventory_fixture()
+        invalid["ecu_id"]["ansi"] = "XX"
+        messages = await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1", "inventory": invalid},
+        ])
+        self.assertEqual(messages[0]["type"], "registration_error")
+        candidate = inventory_fixture()
+        candidate["sgw_serial_number"]["ansi"] = "TF1230018P00011"
+        candidate["sgw_serial_number"]["hex"] = b"TF1230018P00011".hex(" ").upper()
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1", "inventory": candidate}
+        ])
+        _, details = await self.request("GET", "/registered_tbm/VIN1")
+        self.assertEqual(details["inventory"], inventory)
+        self.assertEqual(self.state.pending_inventory, {})
+
+    async def test_pending_inventory_is_removed_on_disconnect(self):
+        await self.inventory_session([
+            {"type": "register_request", "vin": "NEWVIN", "inventory": inventory_fixture()},
+            self.inventory_authentication("NEWVIN"),
+        ])
+        self.assertNotIn("NEWVIN", self.state.pending_inventory)
+        self.assertNotIn("NEWVIN", self.state.pending_tbms)
+        self.assertIsNone(self.database.execute("SELECT vin FROM registered_tbms WHERE vin='NEWVIN'").fetchone())
+
+    async def test_vehicle_without_inventory_remains_supported(self):
+        status, details = await self.request("GET", "/registered_tbm/VIN1")
+        self.assertEqual((status, details["inventory"]), (200, None))
+        inventory = inventory_fixture()
+        self.database.execute("UPDATE registered_tbms SET inventory=?", (json.dumps(inventory),))
+        await self.inventory_session([
+            {"type": "register_request", "vin": "VIN1"}, self.inventory_authentication()
+        ])
+        _, details = await self.request("GET", "/registered_tbm/VIN1")
+        self.assertEqual(details["inventory"], inventory)
+        self.assertEqual(await self.request("GET", "/registered_tbm/MISSING"), (200, {"status": "not_found"}))
+
     async def test_real_websocket_authentication_and_heartbeat(self):
         self.database.execute(
             "INSERT INTO campaigns (campaign_id, vin, status, last_heartbeat_at) VALUES ('ws-campaign', 'VIN1', 'sent', 1)"
@@ -1015,7 +1415,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             {"type": "websocket.connect"},
             {"type": "websocket.receive", "text": json.dumps({"type": "register_request", "vin": "VIN1"})},
             {"type": "websocket.receive", "text": json.dumps({"type": "auth_response", "vin": "VIN1", "response": authentication})},
-            {"type": "websocket.receive", "text": json.dumps({"type": "heartbeat"})},
+            {"type": "websocket.receive", "text": json.dumps({"type": "heartbeat", "vin": "VIN1"})},
             {"type": "websocket.disconnect", "code": 1000}
         ])
         sent = []

@@ -5,6 +5,7 @@ from uuid import uuid4
 
 pending_auth = {}
 pending_tbms = {}
+pending_inventory = {}
 connected_tbms = {}
 logs = []
 log_sequences = []

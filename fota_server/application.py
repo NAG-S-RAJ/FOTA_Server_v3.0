@@ -14,7 +14,7 @@ from starlette.background import BackgroundTask
 
 from . import config as settings, database, state
 from .campaigns import campaign_watchdog, close_expired_campaigns, router as campaigns_router
-from .firmware import router as firmware_router
+from .packages import router as packages_router
 from .storage import router as storage_router
 from .vehicles import router as vehicles_router
 from .websocket import router as websocket_router
@@ -160,6 +160,6 @@ def create_app():
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    for route_group in (router, campaigns_router, vehicles_router, firmware_router, storage_router, websocket_router):
+    for route_group in (router, campaigns_router, vehicles_router, packages_router, storage_router, websocket_router):
         application.include_router(route_group)
     return application

@@ -100,13 +100,13 @@ async def login(credentials: dict):
 
 def _required_role(method, path):
     """Map API operations to the minimum viewer, operator, or admin role."""
-    if path in ("/logs", "/download_logs", "/github_test"):
+    if path in ("/logs", "/download_logs"):
         return "admin"
     admin_paths = (
         path == "/register_tbm" or path.startswith("/approve/") or
         path.startswith("/reject/") or path.startswith("/registered_tbm/") and method == "DELETE" or
         path.startswith("/registered_tbm/") and method == "PUT" or
-        path.startswith("/upload") or path == "/upload_firmware" or
+        path.startswith("/upload") or
         path.startswith("/campaign/") and method == "DELETE"
     )
     if admin_paths:

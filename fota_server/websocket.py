@@ -11,6 +11,7 @@ from . import config as settings, database, state
 from .campaign_status import campaign_progress_value, is_active_campaign_status
 from .campaigns import dispatch_waiting_campaigns, fail_campaign
 from .events import record_campaign_event
+from .vehicles import validate_inventory
 
 router = APIRouter(tags=["Devices"])
 
@@ -24,6 +25,8 @@ async def websocket_endpoint(
     await websocket.accept()
 
     vin = None
+    registration_vin = None
+    registration_inventory = None
     client = getattr(websocket, "client", None)
     state.add_log(f"[WS][CONNECTION_OPENED] client={client}")
 
@@ -58,7 +61,7 @@ async def websocket_endpoint(
                     continue
                 database.ensure_connection()
                 database.cursor.execute(
-                    "SELECT status FROM campaigns WHERE campaign_id=%s AND vin=%s",
+                    "SELECT status, package_name FROM campaigns WHERE campaign_id=%s AND vin=%s",
                     (data.get("campaign_id"), vin)
                 )
                 campaign_row = database.cursor.fetchone()
@@ -70,10 +73,26 @@ async def websocket_endpoint(
                                   f"campaign={data.get('campaign_id')} status={campaign_row[0]}")
                     continue
                 campaign_status = campaign_row[0]
+                if campaign_row[1] and msg_type in ("running", "progress", "completed", "checksum_failed", "transfer_failed"):
+                    state.add_log(f"[DEVICE][PACKAGE_RECEIPT_ONLY] vin={vin} campaign={data.get('campaign_id')} "
+                                  f"type={msg_type} ignored; package campaigns only acknowledge receipt")
+                    continue
 
             if msg_type == "register_request":
 
                 vin = data["vin"]
+                registration_vin = vin
+                registration_inventory = None
+                if "inventory" in data:
+                    try:
+                        registration_inventory = validate_inventory(data["inventory"])
+                    except ValueError as exc:
+                        state.add_log(f"[DEVICE][INVALID_INVENTORY] vin={vin} {exc}")
+                        await websocket.send_text(json.dumps({
+                            "type": "registration_error", "message": str(exc)
+                        }))
+                        await websocket.close()
+                        return
 
                 # Keep the challenge tied to this VIN and expire it if the client delays its response.
                 challenge = secrets.token_hex(16)
@@ -105,6 +124,11 @@ async def websocket_endpoint(
                vin = data["vin"]
 
                response = data["response"]
+
+               if registration_inventory is not None and vin != registration_vin:
+                   state.add_log(f"[DEVICE][INVENTORY_VIN_MISMATCH] vin={vin}")
+                   await websocket.close()
+                   return
 
                if vin not in state.pending_auth:
 
@@ -198,6 +222,14 @@ async def websocket_endpoint(
                 
                         return
 
+                   if registration_inventory is not None:
+                       database.cursor.execute(
+                           "UPDATE registered_tbms SET inventory=%s WHERE vin=%s",
+                           (json.dumps(registration_inventory, ensure_ascii=True), vin)
+                       )
+                       database.conn.commit()
+                       state.add_log(f"[VEHICLE][INVENTORY_UPDATED] vin={vin}")
+
                    state.connected_tbms[vin] = websocket
 
                    await websocket.send_text(
@@ -214,6 +246,10 @@ async def websocket_endpoint(
 
                    # Unknown VINs authenticate first but remain unable to send approved-device messages.
                    state.pending_tbms[vin] = websocket
+                   if registration_inventory is not None:
+                       state.pending_inventory[vin] = registration_inventory
+                   else:
+                       state.pending_inventory.pop(vin, None)
 
                    state.add_log(
                        f"[AUTH][PENDING_APPROVAL] vin={vin} not registered; waiting for operator approval"
@@ -222,6 +258,9 @@ async def websocket_endpoint(
             elif msg_type in ("heartbeat", "campaign_request"):
                 if state.connected_tbms.get(vin) is not websocket:
                     state.add_log(f"[DEVICE][HEARTBEAT_IGNORED] vin={vin} type={msg_type} from unapproved connection")
+                    continue
+                if data.get("vin") != vin:
+                    state.add_log(f"[DEVICE][HEARTBEAT_VIN_MISMATCH] authenticated_vin={vin} received_vin={data.get('vin')!r}")
                     continue
                 database.ensure_connection()
                 database.cursor.execute(
@@ -240,12 +279,32 @@ async def websocket_endpoint(
                     f"[DEVICE][PING] vin={vin} type={msg_type}"
                 )
 
-                # Offline executions and due retries dispatch only after an approved vehicle pings.
                 await dispatch_waiting_campaigns(vin, websocket)
 
             elif msg_type == "campaign_ack":
                 if campaign_status.lower() != "sent":
                     state.add_log(f"[DEVICE][ACK_IGNORED] vin={vin} campaign={data['campaign_id']} status={campaign_status}")
+                    continue
+                if campaign_row[1]:
+                    if data.get("package_name") != campaign_row[1]:
+                        state.add_log(f"[DEVICE][PACKAGE_ACK_MISMATCH] vin={vin} campaign={data['campaign_id']}")
+                        continue
+                    now = time.time()
+                    database.cursor.execute(
+                        """
+                        UPDATE campaigns SET status='completed', last_progress_at=%s, completed_at=%s
+                        WHERE campaign_id=%s AND vin=%s AND status='sent'
+                        """,
+                        (now, now, data["campaign_id"], vin)
+                    )
+                    database.conn.commit()
+                    record_campaign_event(
+                        data["campaign_id"], vin, "Package Received", "SUCCESS",
+                        f"Vehicle acknowledged package folder {campaign_row[1]}. "
+                        "Receipt only; no download, flashing, or version update."
+                    )
+                    state.add_log(f"[DEVICE][PACKAGE_RECEIVED] vin={vin} campaign={data['campaign_id']} "
+                                  f"package={campaign_row[1]}")
                     continue
 
                 database.ensure_connection()
@@ -484,6 +543,7 @@ async def websocket_endpoint(
                 if state.pending_tbms[vin] is websocket:
                 
                     del state.pending_tbms[vin]
+                    state.pending_inventory.pop(vin, None)
     
                     state.add_log(
                         f"[WS][REMOVED_PENDING] vin={vin}"

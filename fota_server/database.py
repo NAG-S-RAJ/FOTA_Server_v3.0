@@ -85,6 +85,8 @@ def initialize_database():
     )
     """)
 
+    cursor.execute("ALTER TABLE registered_tbms ADD COLUMN IF NOT EXISTS inventory TEXT")
+
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS campaigns(
 
@@ -130,7 +132,8 @@ def initialize_database():
         ("stopped_at", "DOUBLE PRECISION"),
         ("initiation", "VARCHAR(20) DEFAULT 'immediate'"),
         ("scheduled_at", "DOUBLE PRECISION"),
-        ("description", "TEXT")
+        ("description", "TEXT"),
+        ("package_name", "VARCHAR(255)")
     ):
         cursor.execute(f"ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS {column} {definition}")
 

@@ -17,7 +17,7 @@ The launch file remains `server.py`; application code lives in `fota_server/`.
 | `fota_server/campaigns.py` | Campaign creation, execution, stopping, deletion, listing and timeout watchdog |
 | `fota_server/campaign_status.py` | Pure campaign-state, progress and timeout rules |
 | `fota_server/vehicles.py` | Vehicle registration, listing, versions, approval, rejection and deletion |
-| `fota_server/firmware.py` | GitHub firmware repository, latest releases, history and downloads |
+| `fota_server/packages.py` | Read-only GitHub package folder listing |
 | `fota_server/storage.py` | Local binary upload/download and SHA-256 calculation |
 | `fota_server/websocket.py` | Device authentication, heartbeats, progress and completion messages |
 
@@ -31,7 +31,7 @@ from the server package and keep their existing launch commands.
 
 ## Run and Build
 
-From `FOTA_Server_v2.0`, install dependencies:
+From `FOTA_Server_v3.0`, install dependencies:
 
 ```console
 python -m pip install -r requirements.txt
@@ -61,9 +61,9 @@ Configuration is centralized in `fota_server/config.py`:
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection URL, required at startup |
 | `PORT` | Port used by `python server.py` |
-| `PUBLIC_URL` | Public server origin used in device firmware download URLs |
-| `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO` | Firmware repository access |
-| `GITHUB_BRANCH` | Firmware repository branch, defaults to `main` |
+| `PUBLIC_URL` | Public server origin; defaults to `https://fota-server-v3-0.onrender.com` |
+| `GITHUB_TOKEN` | Optional server-side GitHub token for reading package folders |
+| `PACKAGE_REPOSITORY` | Package folder repository, defaults to `NAG-S-RAJ/Packages`; uses its default branch |
 | `CAMPAIGN_ACK_TIMEOUT_SECONDS` | Acknowledgement-stage deadline |
 | `CAMPAIGN_RUNNING_TIMEOUT_SECONDS` | Running/progress stall deadline |
 
@@ -83,6 +83,93 @@ requests, WebSocket authentication, shared reconnect state and startup/shutdown.
 They use isolated database/network fixtures; they do not contact PostgreSQL,
 GitHub or physical devices.
 
+## Vehicle Inventory
+
+Manifest-enabled TBMs include an optional `inventory` object in their WebSocket
+`register_request`, alongside `vin`. It contains `ecu_id`, `sgw_serial_number`,
+`hw_part_number`, `sgw_scomo_id`, `unified_sw_part_number`, and `proxi_model_yr`.
+Each field supplies its byte `offset`, `length`, `hex`, and Windows-1252 `ansi`
+value. The server validates the offsets, lengths, and matching ANSI/hex bytes.
+Invalid inventory produces `registration_error` and closes the connection.
+
+Inventory is saved only after successful device authentication. Registered VINs
+refresh their inventory when reconnecting. For new VINs, inventory remains
+pending until operator approval and is discarded if the pending device
+disconnects or is rejected. Older clients without inventory remain supported
+and do not erase previously saved inventory.
+
+### VIN-Matched Campaign Dispatch
+
+Execute always places the campaign in `waiting_vehicle`, including when the
+VIN is already online. The dashboard labels this **Waiting for Matching VIN
+Ping**. It does not send campaign details until the next authenticated ping.
+
+Each approved TBM heartbeat includes its VIN and all six current-session
+inventory fields. Before dispatch, the server verifies the sending socket is
+the approved connection for that VIN and the payload VIN equals its authenticated
+VIN. Only queued campaigns with this same VIN are eligible. Other inventory
+parameters are not compared or required for dispatch.
+An already-connected TBM simply sends its next 30-second heartbeat; no reconnect
+or new SGW file transfer is required.
+
+Missing or different heartbeat VINs cannot dispatch campaigns. Legacy clients
+without inventory can receive campaigns after authentication and approval by
+sending a matching VIN ping. Registration inventory, when supplied, is still
+validated and stored for display; this is separate from campaign matching.
+Due scheduled campaigns enter the same queue, and retries also require a valid
+VIN ping. One active deployment per VIN and atomic claim updates prevent
+duplicate dispatch. A busy VIN's queued work waits for a later valid ping.
+
+Startup adds a nullable `inventory TEXT` column to `registered_tbms` using an
+idempotent migration. The column holds JSON text, not JSONB, because manifest
+fields contain NUL bytes, which PostgreSQL JSONB cannot represent. JSON escapes
+preserve these bytes without placing NUL characters in PostgreSQL text.
+`GET /registered_tbm/{vin}` now also returns `inventory` (or `null`), `added_on`,
+and `vehicle_connected`. Saved inventory remains available when the VIN is offline.
+
+Deploy/restart the updated server first to apply this migration, then deploy the
+updated TBM and v3 dashboard. The configured database user needs permission to
+alter `registered_tbms`. Database configuration is unchanged. The public server
+origin is `https://fota-server-v3-0.onrender.com`; update any existing Render
+`PUBLIC_URL` override to this value.
+
+## Package-Name Campaigns
+
+`GET /packages` lists root-level directories from
+`https://github.com/NAG-S-RAJ/Packages` (or `PACKAGE_REPOSITORY`), excluding files.
+The existing optional `GITHUB_TOKEN` authenticates package-list requests using
+`Authorization: Bearer ...`, just as before. Set it in the server's Render
+environment, never in dashboard JavaScript. The same token is sufficient if it
+has access to `NAG-S-RAJ/Packages`: a fine-grained token needs **Contents: Read**
+for that repository. A token restricted to the previous repository must be
+granted access to this one. Public repositories can also be listed without a
+token, subject to GitHub's lower unauthenticated rate limit.
+
+Set `PACKAGE_REPOSITORY=NAG-S-RAJ/Packages` (already the default).
+`GITHUB_OWNER`, `GITHUB_REPO`, and `GITHUB_BRANCH` are no longer used.
+The old firmware-repository page and upload, latest-release, history, download,
+and GitHub-test APIs have been removed. Existing local-file delivery for older
+campaign records is independent of the removed GitHub repository feature.
+
+GitHub errors return HTTP 502, not an empty/successful package list. Package
+folders need a tracked placeholder such as `.gitkeep`; Git does not track empty
+directories.
+
+Create a campaign with `target_ecu=SGW|SPAAK|BOTH` and `package_name=<folder name>`
+alongside the normal VIN, campaign metadata, initiation, and retry settings.
+No firmware file or version is accepted in a package-name campaign. Creation
+verifies that the folder is currently available. Startup adds a nullable
+`campaigns.package_name VARCHAR(255)` column; deploy/restart the server before
+the updated dashboard and TBM.
+
+Execute, scheduling, retries, and VIN-only heartbeat matching are unchanged.
+The device message includes the selected folder name, not a path, archive,
+download URL, checksum, or software version. The TBM echoes `package_name` in
+`campaign_ack`. A matching acknowledgement completes **receipt only**, recording
+`Package Received` without updating vehicle versions or claiming installation.
+Package campaigns cannot report firmware progress or installation completion.
+Previously stored firmware campaigns retain their existing delivery behavior.
+
 ## Campaign Timeouts
 
 The server starts a campaign watchdog with the FastAPI application and checks
@@ -98,7 +185,8 @@ Acknowledgement and running deadlines can be configured with the positive-intege
 environment variables `CAMPAIGN_ACK_TIMEOUT_SECONDS` and
 `CAMPAIGN_RUNNING_TIMEOUT_SECONDS`. The heartbeat deadline is fixed at 10 minutes.
 
-Timers start at execution, not creation. Heartbeats update only the heartbeat
+Timers start at actual dispatch after the matching authenticated VIN ping, not at
+creation or when Execute queues the campaign. Heartbeats update only the heartbeat
 timer. Repeated acknowledgements, repeated running notifications, and unchanged
 or decreasing download percentages do not extend the progress deadline.
 

@@ -11,6 +11,39 @@ from . import database, state
 
 router = APIRouter(tags=["Vehicles"])
 
+INVENTORY_FIELDS = (
+    ("ecu_id", 43, 2),
+    ("sgw_serial_number", 45, 15),
+    ("hw_part_number", 60, 46),
+    ("sgw_scomo_id", 6, 33),
+    ("unified_sw_part_number", 39, 57),
+    ("proxi_model_yr", 96, 8),
+)
+
+
+def validate_inventory(value: object) -> dict[str, dict[str, str | int]]:
+    """Validate the manifest contract before storing device-provided inventory."""
+    if not isinstance(value, dict) or set(value) != {name for name, _, _ in INVENTORY_FIELDS}:
+        raise ValueError("Inventory must contain all six manifest fields")
+    result: dict[str, dict[str, str | int]] = {}
+    for name, offset, length in INVENTORY_FIELDS:
+        field = value[name]
+        if not isinstance(field, dict) or field.get("offset") != offset or field.get("length") != length:
+            raise ValueError(f"Invalid inventory offset or length for {name}")
+        text, hex_text = field.get("ansi"), field.get("hex")
+        if (not isinstance(text, str) or len(text) != length
+                or not isinstance(hex_text, str) or len(hex_text) > length * 3):
+            raise ValueError(f"Invalid inventory text or hex for {name}")
+        try:
+            raw = bytes.fromhex(hex_text)
+            valid = len(raw) == length and raw.decode("cp1252") == text
+        except ValueError as exc:
+            raise ValueError(f"Invalid inventory bytes for {name}") from exc
+        if not valid:
+            raise ValueError(f"Inventory text and bytes do not match for {name}")
+        result[name] = {"offset": offset, "length": length, "hex": raw.hex(" ").upper(), "ansi": text}
+    return result
+
 
 @router.delete("/registered_tbm/{vin}")
 async def delete_registered_tbm(
@@ -53,7 +86,11 @@ async def get_tbm(
 
     sgw_version,
 
-    spaak_version
+    spaak_version,
+
+    inventory,
+
+    added_on
 
     FROM registered_tbms
 
@@ -80,7 +117,13 @@ async def get_tbm(
 
     "sgw_version": row[1],
 
-    "spaak_version": row[2]
+    "spaak_version": row[2],
+
+    "inventory": json.loads(row[3]) if row[3] is not None else None,
+
+    "added_on": row[4],
+
+    "vehicle_connected": vin in state.connected_tbms
 
 }
 
@@ -224,23 +267,27 @@ async def approve(vin: str):
                 vin,
                 sgw_version,
                 spaak_version,
-                added_on
+                added_on,
+                inventory
             )
             VALUES
             (
                 %s,
                 %s,
                 %s,
+                %s,
                 %s
             )
             ON CONFLICT (vin)
-            DO NOTHING
+            DO UPDATE SET inventory=COALESCE(EXCLUDED.inventory, registered_tbms.inventory)
             """,
             (
                 vin,
                 "1.0",
                 "1.0",
-                datetime.now(ZoneInfo("Asia/Kolkata"))
+                datetime.now(ZoneInfo("Asia/Kolkata")),
+                json.dumps(state.pending_inventory[vin], ensure_ascii=True)
+                if vin in state.pending_inventory else None
             )
         )
 
@@ -258,6 +305,7 @@ async def approve(vin: str):
         }
 
     del state.pending_tbms[vin]
+    state.pending_inventory.pop(vin, None)
 
     state.connected_tbms[vin] = ws
 
@@ -298,6 +346,7 @@ async def reject(vin: str):
     await ws.close()
 
     del state.pending_tbms[vin]
+    state.pending_inventory.pop(vin, None)
 
     state.add_log(
         f"[APPROVAL][REJECTED] vin={vin}"
