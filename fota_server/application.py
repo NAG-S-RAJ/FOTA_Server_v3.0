@@ -15,7 +15,6 @@ from starlette.background import BackgroundTask
 from . import config as settings, database, state
 from .campaigns import campaign_watchdog, close_expired_campaigns, router as campaigns_router
 from .packages import router as packages_router
-from .storage import router as storage_router
 from .vehicles import router as vehicles_router
 from .websocket import router as websocket_router
 
@@ -136,10 +135,9 @@ async def campaign_lifespan(application):
         close_expired_campaigns()
     except Exception as error:
         state.add_log(f"[CAMPAIGN][AUTO_CLOSE_ERROR] {type(error).__name__}: {error}")
-    os.makedirs(settings.UPLOAD_FOLDER, exist_ok=True)
     os.makedirs(settings.CAPTURE_FOLDER, exist_ok=True)
     watchdog = asyncio.create_task(campaign_watchdog())
-    state.add_log(f"[SERVER][READY] uploads={settings.UPLOAD_FOLDER} public_url={settings.PUBLIC_URL}")
+    state.add_log(f"[SERVER][READY] public_url={settings.PUBLIC_URL}")
     try:
         yield
     finally:
@@ -160,6 +158,6 @@ def create_app():
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    for route_group in (router, campaigns_router, vehicles_router, packages_router, storage_router, websocket_router):
+    for route_group in (router, campaigns_router, vehicles_router, packages_router, websocket_router):
         application.include_router(route_group)
     return application

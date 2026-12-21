@@ -106,7 +106,7 @@ def _required_role(method, path):
         path == "/register_tbm" or path.startswith("/approve/") or
         path.startswith("/reject/") or path.startswith("/registered_tbm/") and method == "DELETE" or
         path.startswith("/registered_tbm/") and method == "PUT" or
-        path.startswith("/upload") or
+        path == "/upload_capture" or
         path.startswith("/campaign/") and method == "DELETE"
     )
     if admin_paths:
@@ -120,8 +120,7 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
     """Enforce role-based access and audit all mutating operator requests."""
 
     async def dispatch(self, request, call_next):
-        if (request.method == "OPTIONS" or request.url.path in ("/", "/auth/login") or
-            request.method == "GET" and request.url.path.startswith("/files/")):
+        if request.method == "OPTIONS" or request.url.path in ("/", "/auth/login"):
             return await call_next(request)
         authorization = request.headers.get("authorization", "")
         scheme, _, token = authorization.partition(" ")

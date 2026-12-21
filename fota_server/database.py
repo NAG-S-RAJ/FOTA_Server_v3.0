@@ -41,24 +41,9 @@ def ensure_connection():
 
 
 def migrate_spaak_schema(database_cursor):
-    """Rename legacy BCM columns and values while preserving existing SPAAK data."""
-    columns = (
-        ("campaigns", "bcm_firmware", "spaak_firmware"),
-    )
-    for table, previous, current in columns:
-        database_cursor.execute(
-            """
-            SELECT column_name FROM information_schema.columns
-            WHERE table_schema=current_schema() AND table_name=%s
-              AND column_name IN (%s, %s)
-            """,
-            (table, previous, current)
-        )
-        existing = {row[0] for row in database_cursor.fetchall()}
-        if previous in existing and current not in existing:
-            database_cursor.execute(f"ALTER TABLE {table} RENAME COLUMN {previous} TO {current}")
-        elif previous in existing and current in existing:
-            database_cursor.execute(f"UPDATE {table} SET {current}=COALESCE({current}, {previous})")
+    """Remove file selections while retaining campaign records and normalizing old ECU names."""
+    for column in ("sgw_firmware", "spaak_firmware", "bcm_firmware"):
+        database_cursor.execute(f"ALTER TABLE campaigns DROP COLUMN IF EXISTS {column}")
     database_cursor.execute(
         "UPDATE campaigns SET target_ecu=REPLACE(target_ecu, %s, %s) WHERE target_ecu LIKE %s",
         ("BCM", "SPAAK", "%BCM%")
@@ -91,10 +76,6 @@ def initialize_database():
         target_ecu VARCHAR(20),
 
         campaign_name VARCHAR(200),
-
-        sgw_firmware VARCHAR(255),
-
-        spaak_firmware VARCHAR(255),
 
         status VARCHAR(50),
 

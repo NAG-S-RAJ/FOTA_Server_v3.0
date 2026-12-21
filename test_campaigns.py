@@ -26,12 +26,17 @@ TBM_ROOT = ROOT.parent.parent / "TBM_SW" / "TBM_SW_v2.0" / "tbm"
 
 
 def load_server_functions(namespace, names):
-    functions = []
+    definitions = []
     for path in [ROOT / "server.py", *sorted((ROOT / "fota_server").glob("*.py"))]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        functions.extend(node for node in tree.body
-                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names)
-    exec(compile(ast.Module(body=functions, type_ignores=[]), "server modules", "exec"), namespace)
+        definitions.extend(
+            node for node in tree.body
+            if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names)
+            or (isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in names for target in node.targets
+            ))
+        )
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), "server modules", "exec"), namespace)
 
 
 class HTTPException(Exception):
@@ -85,16 +90,12 @@ class DatabaseCursor:
 
 class SchemaCursor(DatabaseCursor):
     def execute(self, query, parameters=()):
-        self.schema_rows = None
-        if "information_schema.columns" in query:
-            table, previous, current = parameters
-            self.schema_rows = [(row[1],) for row in self.cursor.execute(f"PRAGMA table_info({table})")
-                                if row[1] in (previous, current)]
-        else:
-            super().execute(query, parameters)
-
-    def fetchall(self):
-        return self.schema_rows if self.schema_rows is not None else super().fetchall()
+        if query.startswith("ALTER TABLE campaigns DROP COLUMN IF EXISTS "):
+            column = query.rsplit(" ", 1)[-1]
+            if column not in {row[1] for row in self.cursor.execute("PRAGMA table_info(campaigns)")}:
+                return
+            query = query.replace("DROP COLUMN IF EXISTS", "DROP COLUMN")
+        super().execute(query, parameters)
 
 
 def inventory_fixture():
@@ -146,7 +147,6 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             CREATE TABLE campaigns (
                 campaign_id TEXT PRIMARY KEY, vin TEXT, status TEXT, target_ecu TEXT,
                 campaign_name TEXT, sgw_target_version TEXT, spaak_target_version TEXT,
-                sgw_firmware TEXT, spaak_firmware TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 execution_started_at REAL, last_heartbeat_at REAL, last_progress_at REAL,
                 failed_at REAL, error_code TEXT, error_message TEXT,
@@ -166,10 +166,8 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             INSERT INTO registered_tbms (vin, sgw_version, spaak_version) VALUES ('VIN1', '1.0', '1.0');
         """)
         decorator = lambda route: lambda function: function
-        firmware_directory = tempfile.TemporaryDirectory()
-        self.addCleanup(firmware_directory.cleanup)
-        (Path(firmware_directory.name) / "sgw.bin").write_bytes(b"firmware")
-        (Path(firmware_directory.name) / "spaak.bin").write_bytes(b"spaak firmware")
+        capture_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(capture_directory.cleanup)
         self.namespace = {
             "app": SimpleNamespace(post=decorator, websocket=decorator, get=decorator),
             "cursor": DatabaseCursor(self.database),
@@ -186,8 +184,8 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             "asyncio": asyncio, "CAMPAIGN_ACK_TIMEOUT_SECONDS": 600,
             "asynccontextmanager": asynccontextmanager, "suppress": suppress,
             "CAMPAIGN_RUNNING_TIMEOUT_SECONDS": 600,
-            "os": os, "UPLOAD_FOLDER": firmware_directory.name,
-            "get_sha256": lambda path: "test-checksum"
+            "os": os, "run_in_threadpool": asyncio.to_thread,
+            "get_packages": lambda: {"packages": ["SGW_Package", "SPAAK_Package"]}
         }
         self.namespace["INVENTORY_FIELDS"] = tuple(
             (name, field["offset"], field["length"]) for name, field in inventory_fixture().items()
@@ -203,20 +201,19 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             logs=[], add_log=self.namespace["add_log"]
         )
         self.namespace["settings"] = SimpleNamespace(
-            AUTH_SECRET="secret", UPLOAD_FOLDER=firmware_directory.name,
-            CAPTURE_FOLDER=firmware_directory.name,
+            AUTH_SECRET="secret", CAPTURE_FOLDER=capture_directory.name,
             PUBLIC_URL="https://fota-server-v3-0.onrender.com",
             CAMPAIGN_ACK_TIMEOUT_SECONDS=600, CAMPAIGN_RUNNING_TIMEOUT_SECONDS=600,
             CAMPAIGN_WATCHDOG_INTERVAL_SECONDS=5, CAMPAIGN_RETRY_DELAY_SECONDS=30,
             CAMPAIGN_MAX_RETRIES=10, CAMPAIGN_AUTO_CLOSE_DAYS=30
         )
-        self.namespace["storage"] = SimpleNamespace(get_sha256=self.namespace["get_sha256"])
         load_server_functions(self.namespace, {
             "stop_campaign", "websocket_endpoint", "campaign", "execute_campaign", "get_campaigns",
+            "CAMPAIGN_LIST_FIELDS", "campaign_list_item",
             "migrate_spaak_schema",
             "is_active_campaign_status", "campaign_timeout_error", "initialize_campaign_timers", "expire_stalled_campaigns",
             "close_expired_campaigns",
-            "campaign_progress_value", "campaign_lifespan", "campaign_payload", "fail_campaign", "campaign_watchdog",
+            "campaign_progress_value", "campaign_lifespan", "fail_campaign", "campaign_watchdog",
             "dispatch_waiting_campaigns", "record_campaign_event", "format_epoch", "start_scheduled_campaigns",
             "validate_sgw_report",
             "acknowledge_report",
@@ -277,7 +274,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
     async def create_draft(self):
         return await self.namespace["campaign"](
             campaign_id="draft-1", vin="VIN1", campaign_name="Gateway update",
-            sgw_firmware="sgw.bin", execute=False
+            target_ecu="SGW", package_name="SGW_Package", execute=False
         )
 
     async def test_create_execute_stop_lifecycle(self):
@@ -292,7 +289,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(message["type"] == "campaign" for message in socket.sent))
         socket = await self.send_device_messages([{"type": "heartbeat"}], on_approved=execute)
         self.assertEqual(socket.sent[-1]["type"], "campaign")
-        self.assertEqual(socket.sent[-1]["sgw_firmware"], "sgw.bin")
+        self.assertEqual(socket.sent[-1]["package_name"], "SGW_Package")
         result = await self.namespace["stop_campaign"]("draft-1")
         self.assertEqual(result["status"], "stopped")
         with self.assertRaises(HTTPException) as raised:
@@ -365,11 +362,11 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         after_execution = self.database.execute("SELECT created_at FROM campaigns WHERE campaign_id='draft-1'").fetchone()[0]
         self.assertEqual(after_execution, created_at)
 
-    async def test_spaak_campaign_execution_and_completion(self):
+    async def test_spaak_package_dispatch(self):
         self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
         result = await self.namespace["campaign"](
             campaign_id="spaak-campaign", vin="VIN1", campaign_name="SPAAK update",
-            spaak_firmware="spaak.bin", execute=False
+            target_ecu="SPAAK", package_name="SPAAK_Package", execute=False
         )
         self.assertEqual(result["status"], "created")
         await self.namespace["execute_campaign"]("spaak-campaign")
@@ -377,21 +374,20 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         payload = socket.sent[-1]
         self.assertEqual(payload["target_ecu"], "SPAAK")
         self.assertFalse(any("version" in key for key in payload))
-        self.assertEqual(payload["spaak_firmware"], "spaak.bin")
+        self.assertEqual(payload["package_name"], "SPAAK_Package")
         self.assertFalse(any("bcm" in key.lower() for key in payload))
-        self.namespace["connected_tbms"].clear()
-        await self.send_device_messages([{"type": "completed", "campaign_id": "spaak-campaign",
-                                         "target_ecu": "SPAAK", "spaak_version": "3.0"}])
-        self.assertEqual(self.database.execute("SELECT spaak_version FROM registered_tbms").fetchone()[0], "1.0")
 
-    async def test_existing_database_is_migrated_without_data_loss(self):
-        self.database.execute("ALTER TABLE campaigns RENAME COLUMN spaak_firmware TO bcm_firmware")
-        self.database.execute("UPDATE campaigns SET target_ecu='BCM', bcm_firmware='existing.bin'")
-        for attempt in range(2):
+    async def test_existing_database_drops_firmware_columns_but_keeps_campaigns(self):
+        legacy_columns = {"sgw_firmware", "spaak_firmware", "bcm_firmware"}
+        for column in legacy_columns:
+            self.database.execute(f"ALTER TABLE campaigns ADD COLUMN {column} TEXT DEFAULT 'old.bin'")
+        self.database.execute("UPDATE campaigns SET target_ecu='BCM', package_name='Existing_Package'")
+        for _ in range(2):
             self.namespace["migrate_spaak_schema"](SchemaCursor(self.database))
-        self.assertEqual(self.database.execute("SELECT spaak_version FROM registered_tbms").fetchone()[0], "1.0")
-        row = self.database.execute("SELECT target_ecu, spaak_firmware FROM campaigns").fetchone()
-        self.assertEqual(row, ("SPAAK", "existing.bin"))
+        columns = {row[1] for row in self.database.execute("PRAGMA table_info(campaigns)")}
+        self.assertFalse(columns & legacy_columns)
+        row = self.database.execute("SELECT target_ecu, package_name, status FROM campaigns").fetchone()
+        self.assertEqual(row, ("SPAAK", "Existing_Package", "sent"))
 
     async def send_device_messages(self, messages, on_approved=None):
         authentication = [
@@ -443,7 +439,7 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_campaign_is_retried_only_when_vehicle_pings(self):
         await self.namespace["campaign"](
             campaign_id="retry-1", vin="VIN1", campaign_name="Retry update",
-            sgw_firmware="sgw.bin", execute=False, max_retries=2
+            target_ecu="SGW", package_name="SGW_Package", execute=False, max_retries=2
         )
         self.database.execute("DELETE FROM campaigns WHERE campaign_id='campaign-1'")
         socket = TestSocket()
@@ -451,15 +447,21 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         await self.namespace["execute_campaign"]("retry-1")
         self.namespace["connected_tbms"].clear()
         await self.send_device_messages([{"type": "heartbeat"}])
-        await self.send_device_messages([{"type": "campaign_failed", "campaign_id": "retry-1", "reason": "Download failed"}])
+        failure = {"type": "campaign_failed", "campaign_id": "retry-1",
+                   "error_code": "SGW_UNREACHABLE", "retryable": True, "recovery_required": False}
+        async def report_failure():
+            attempt_id = self.database.execute("SELECT attempt_id FROM campaigns").fetchone()[0]
+            await self.send_device_messages([{**failure, "attempt_id": attempt_id}])
+
+        await report_failure()
         self.assertEqual(self.status(), "waiting_retry")
         self.database.execute("UPDATE campaigns SET failed_at=1")
         await self.send_device_messages([{"type": "heartbeat"}])
         self.assertEqual(self.database.execute("SELECT status, retry_count FROM campaigns").fetchone(), ("sent", 1))
-        await self.send_device_messages([{"type": "campaign_failed", "campaign_id": "retry-1"}])
+        await report_failure()
         self.database.execute("UPDATE campaigns SET failed_at=1")
         await self.send_device_messages([{"type": "heartbeat"}])
-        await self.send_device_messages([{"type": "campaign_failed", "campaign_id": "retry-1"}])
+        await report_failure()
         self.assertEqual(self.database.execute("SELECT status, retry_count FROM campaigns").fetchone(), ("failed", 2))
         history = [row[0] for row in self.database.execute("SELECT event_type FROM campaign_events ORDER BY id")]
         self.assertEqual(history[:4], [
@@ -475,11 +477,18 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         result = await self.namespace["stop_campaign"]("campaign-1")
         self.assertEqual((result["status"], self.status()), ("stopped", "stopped"))
 
+    async def test_queued_campaign_without_package_fails_without_dispatch(self):
+        self.database.execute("UPDATE campaigns SET status='waiting_vehicle', max_retries=2")
+        socket = await self.send_device_messages([{"type": "heartbeat"}])
+        self.assertFalse(any(message["type"] == "campaign" for message in socket.sent))
+        self.assertEqual(self.database.execute("SELECT status, error_code FROM campaigns").fetchone(),
+                         ("failed", "PACKAGE_REQUIRED"))
+
     async def test_invalid_retry_count_rejected(self):
         with self.assertRaises(HTTPException) as raised:
             await self.namespace["campaign"](
                 campaign_id="bad", vin="VIN1", campaign_name="x",
-                sgw_firmware="sgw.bin", execute=False, max_retries=11
+                target_ecu="SGW", package_name="SGW_Package", execute=False, max_retries=11
             )
         self.assertEqual(raised.exception.status_code, 422)
 
@@ -487,7 +496,8 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
         self.database.execute("DELETE FROM campaigns")
         result = await self.namespace["campaign"](
             campaign_id="mode-1", vin="VIN1", campaign_name="Mode",
-            sgw_firmware="sgw.bin", execute=False, initiation=initiation, scheduled_at=scheduled_at,
+            target_ecu="SGW", package_name="SGW_Package", execute=False,
+            initiation=initiation, scheduled_at=scheduled_at,
             description="Gateway fix"
         )
         return result
@@ -531,7 +541,8 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HTTPException) as raised:
                     await self.namespace["campaign"](
                         campaign_id="bad", vin="VIN1", campaign_name="x",
-                        sgw_firmware="sgw.bin", execute=False, initiation=initiation, scheduled_at=scheduled_at
+                        target_ecu="SGW", package_name="SGW_Package", execute=False,
+                        initiation=initiation, scheduled_at=scheduled_at
                     )
                 self.assertEqual(raised.exception.status_code, 422)
 
@@ -581,7 +592,9 @@ class CampaignServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_watchdog_initializes_legacy_timers_only_once(self):
         self.assertEqual(await self.namespace["expire_stalled_campaigns"](1000), [])
+        changes = self.database.total_changes
         self.assertEqual(await self.namespace["expire_stalled_campaigns"](1599), [])
+        self.assertEqual(self.database.total_changes, changes)
         failures = await self.namespace["expire_stalled_campaigns"](1600)
         self.assertEqual(failures[0]["error_code"], "HEARTBEAT_TIMEOUT")
 
@@ -790,7 +803,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             CREATE TABLE campaigns (
                 campaign_id TEXT PRIMARY KEY, vin TEXT, status TEXT, target_ecu TEXT,
                 campaign_name TEXT, sgw_target_version TEXT, spaak_target_version TEXT,
-                sgw_firmware TEXT, spaak_firmware TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 execution_started_at REAL, last_heartbeat_at REAL, last_progress_at REAL,
                 failed_at REAL, error_code TEXT, error_message TEXT,
                 max_retries INTEGER DEFAULT 0, retry_count INTEGER DEFAULT 0, completed_at REAL, stopped_at REAL,
@@ -812,12 +825,10 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         """)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        (Path(directory.name) / "sgw.bin").write_bytes(b"firmware")
         patches = [
             patch.object(database, "conn", self.database),
             patch.object(database, "cursor", DatabaseCursor(self.database)),
             patch.object(database, "ensure_connection", lambda: None),
-            patch.object(config, "UPLOAD_FOLDER", directory.name),
             patch.object(config, "CAPTURE_FOLDER", str(Path(directory.name) / "captures")),
             patch.object(state, "pending_auth", {}),
             patch.object(state, "pending_tbms", {}),
@@ -878,7 +889,6 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             ("get", "/registered_tbms"), ("get", "/registered_tbm/{vin}"),
             ("delete", "/registered_tbm/{vin}"), ("post", "/register_tbm"),
             ("post", "/approve/{vin}"), ("post", "/reject/{vin}"),
-            ("post", "/upload"), ("get", "/files/{filename}"),
             ("get", "/packages"), ("post", "/packages"),
             ("get", "/package_repository"), ("get", "/packages/{package_name}"),
             ("get", "/packages/{package_name}/download")
@@ -959,10 +969,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"status": "not_ready", "checks": {"database": "unavailable"}})
 
     async def test_real_http_campaign_lifecycle(self):
-        status, result = await self.request("POST", "/campaign", {
-            "campaign_id": "http-campaign", "vin": "VIN1", "campaign_name": "HTTP release",
-            "sgw_target_version": "2.0", "sgw_firmware": "sgw.bin", "execute": "false"
-        })
+        status, result = await self.create_package_campaign(campaign_id="http-campaign")
         self.assertEqual((status, result["status"]), (200, "created"))
         status, result = await self.request("POST", "/campaign/http-campaign/stop")
         self.assertEqual(status, 409)
@@ -977,6 +984,12 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.sent[-1]["type"], "stop_campaign")
         status, result = await self.request("GET", "/campaigns")
         self.assertEqual((status, result[0]["status"]), (200, "stopped"))
+        for path in ("/campaigns", "/campaigns/page", "/campaign/http-campaign"):
+            status, response = await self.request("GET", path)
+            self.assertEqual(status, 200)
+            item = response[0] if path == "/campaigns" else response["items"][0] if path.endswith("/page") else response
+            self.assertEqual(item["package_name"], "SGW_Package")
+            self.assertFalse(item.keys() & {"sgw_firmware", "spaak_firmware"})
         status, result = await self.request("GET", "/campaign/http-campaign")
         self.assertEqual((status, result["status"]), (200, "stopped"))
         self.assertEqual([event["event_type"] for event in result["history"]],
@@ -1078,6 +1091,7 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         for method, path in (
             ("GET", "/github_test"), ("POST", "/upload_firmware"),
             ("GET", "/latest_firmware"), ("GET", "/firmware_history"), ("GET", "/download_firmware"),
+            ("POST", "/upload"), ("GET", "/files/sgw.bin"),
         ):
             with self.subTest(path=path):
                 self.assertEqual((await self.request(method, path))[0], 404)
@@ -1225,10 +1239,9 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         }):
             return await self.request("POST", "/campaign", parameters)
 
-    async def test_package_campaign_validates_folder_ecu_and_rejects_mixed_firmware(self):
+    async def test_package_campaign_validates_folder_and_ecu(self):
         for overrides in (
             {"package_name": "missing"}, {"package_name": "../SGW_Package"}, {"target_ecu": "UNKNOWN"},
-            {"sgw_firmware": "sgw.bin"},
         ):
             with self.subTest(overrides=overrides):
                 status, _ = await self.create_package_campaign(**overrides)
@@ -1243,6 +1256,15 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
             })
         self.assertEqual(status, 502)
         self.assertEqual(self.database.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0], 0)
+
+    async def test_oversized_package_name_is_rejected_without_repository_lookup(self):
+        with patch.object(self.campaigns, "get_packages") as get_packages:
+            status, result = await self.request("POST", "/campaign", {
+                "campaign_id": "package-campaign", "vin": "VIN1", "campaign_name": "Package",
+                "target_ecu": "SGW", "package_name": "a" * 256, "execute": "false"
+            })
+        self.assertEqual((status, result["detail"]), (422, "Select an available package folder."))
+        get_packages.assert_not_called()
 
     async def test_package_dispatch_waits_for_sgw_installation_without_inventing_versions(self):
         for target in ("SGW", "SPAAK", "BOTH"):
@@ -1492,10 +1514,9 @@ class ModularApplicationTests(unittest.IsolatedAsyncioTestCase):
         }
 
     async def create_inventory_campaign(self, vin="VIN1"):
-        status, result = await self.request("POST", "/campaign", {
-            "campaign_id": "inventory-campaign", "vin": vin, "campaign_name": "Inventory gated",
-            "sgw_target_version": "2.0", "sgw_firmware": "sgw.bin", "execute": "false",
-        })
+        status, result = await self.create_package_campaign(
+            campaign_id="inventory-campaign", vin=vin, campaign_name="Inventory gated"
+        )
         self.assertEqual((status, result["status"]), (200, "created"))
 
     async def test_online_execute_waits_for_next_matching_vin_ping_on_same_socket(self):
@@ -1797,8 +1818,7 @@ class CampaignDeviceTests(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location("campaign_control", TBM_ROOT / "campaign_control.py")
         self.module = importlib.util.module_from_spec(spec)
-        with patch.dict("sys.modules", {"requests": SimpleNamespace()}):
-            spec.loader.exec_module(self.module)
+        spec.loader.exec_module(self.module)
         self.control = self.module.CampaignControl()
 
     def test_worker_stops_without_blocking_receiver(self):
@@ -1827,28 +1847,6 @@ class CampaignDeviceTests(unittest.TestCase):
         release.set()
         self.assertTrue(finished.wait(2))
         self.assertFalse(any(message["type"] == "completed" for message in messages))
-
-    def test_cancelled_download_cleans_partial_file(self):
-        stop_event = threading.Event()
-        socket = self.module.CampaignSocket(SimpleNamespace(), stop_event)
-
-        def chunks(chunk_size):
-            yield b"first"
-            stop_event.set()
-            yield b"second"
-
-        response = SimpleNamespace(raise_for_status=lambda: None, iter_content=chunks)
-        context = unittest.mock.MagicMock()
-        context.__enter__.return_value = response
-        self.module.requests.get = lambda *args, **kwargs: context
-        with tempfile.TemporaryDirectory() as directory:
-            destination = Path(directory) / "firmware.bin"
-            destination.write_bytes(b"original")
-            with self.assertRaises(self.module.CampaignStopped):
-                self.control.download(socket, "mock://firmware", str(destination))
-            self.assertEqual(destination.read_bytes(), b"original")
-            self.assertFalse(Path(str(destination) + ".part").exists())
-
 
 class SgwDecoderTests(unittest.TestCase):
     SGW = bytes.fromhex("ecfa0300cb11")

@@ -11,14 +11,13 @@ The launch file remains `server.py`; application code lives in `fota_server/`.
 | --- | --- |
 | `server.py` | Exposes `app` for Uvicorn and supports `python server.py` |
 | `fota_server/application.py` | App factory, CORS, router registration, startup/shutdown, basic/log APIs |
-| `fota_server/config.py` | Environment configuration, port, authentication constant, upload location |
+| `fota_server/config.py` | Environment configuration, port, authentication constant, capture location |
 | `fota_server/database.py` | PostgreSQL connection, reconnect logic, schema initialization and migrations |
 | `fota_server/state.py` | Shared connected/pending devices, authentication challenges and activity logs |
 | `fota_server/campaigns.py` | Campaign creation, execution, stopping, deletion, listing and timeout watchdog |
 | `fota_server/campaign_status.py` | Pure campaign-state, progress and timeout rules |
 | `fota_server/vehicles.py` | VIN registration, inventory, approval, rejection and deletion |
 | `fota_server/packages.py` | GitHub package folder/file listing and protected, create-only package uploads |
-| `fota_server/storage.py` | Local binary upload/download and SHA-256 calculation |
 | `fota_server/websocket.py` | Device authentication, heartbeats, progress and completion messages |
 
 Database connections are created during application startup, not during imports.
@@ -67,9 +66,8 @@ Configuration is centralized in `fota_server/config.py`:
 | `CAMPAIGN_ACK_TIMEOUT_SECONDS` | Acknowledgement-stage deadline |
 | `CAMPAIGN_RUNNING_TIMEOUT_SECONDS` | Running/progress stall deadline |
 
-Local firmware binaries are stored in the `uploads/` directory next to
-`server.py`, independently of the shell's working directory. Startup applies the
-existing idempotent migrations; the database user needs schema-alter permissions.
+Startup applies the existing idempotent migrations; the database user needs
+schema-alter permissions.
 
 Check syntax and run the test suite without a live database or vehicle:
 
@@ -178,10 +176,12 @@ Publishing to GitHub does not provision the TBM's local `Packages` directory.
 
 Create a campaign with `target_ecu=SGW|SPAAK|BOTH` and `package_name=<folder name>`
 alongside the normal VIN, campaign metadata, initiation, and retry settings.
-No firmware file or version is accepted in a package-name campaign. Creation
-verifies that the folder is currently available. Startup adds a nullable
-`campaigns.package_name VARCHAR(255)` column; deploy/restart the server before
-the updated dashboard and TBM.
+Campaigns require a package folder. Creation verifies that the folder is
+currently available. During startup, the server permanently drops the old
+per-ECU firmware filename columns, including the old BCM alias. Back up the
+database and finish or stop any in-flight file-based campaigns before upgrading.
+The migration keeps campaign records and history, but file-based campaigns
+cannot be executed again. Deploy the updated server, dashboard, and TBM together.
 
 Execute, scheduling, retries, and VIN-only heartbeat matching are unchanged.
 The device message includes the selected folder name, not a path, archive,
@@ -228,7 +228,6 @@ On an idle heartbeat with no active/queued/retrying campaign, the server sends
 `{"type":"campaign_available","campaignAvailable":false}`. TBM sends SGW the full
 framed empty availability message only after five idle minutes, once per idle
 period. No start-install command or installation time is defined/sent here.
-Previously stored firmware campaigns retain their existing delivery behavior.
 
 ## Campaign Timeouts
 
@@ -257,9 +256,9 @@ the API and server logs. Late device messages
 cannot reopen failed campaigns or overwrite their recorded failure. Pending and
 already finished campaigns are excluded from timeout checks.
 
-Timing is stored in the database and survives server restarts. Active campaigns
-without existing timing data receive an initial grace period on their first
-watchdog scan. Existing timestamps are not reset by restarting the server.
+Timing is stored in the database and survives server restarts. The watchdog
+fills in missing timers for active legacy campaigns without changing existing
+timestamps or rewriting rows whose timers are already set.
 
 Deploy the updated server to apply the additional database columns. The database
 user must have permission to alter the campaigns table. Devices must run the
